@@ -114,13 +114,15 @@
  * learns the real source so play-media reaches the handset. */
 /* port-latching: keep A-facing ports stable across dummy answer → real B
  * answer so we do not mid-dialog re-INVITE A when B’s remote RTP changes. */
-/* detect-DTMF + force-transcoding (+ always-transcode): kernel forward relays
- * RFC2833 without userspace, so DTMF-log-dest never fires. force-transcoding
- * keeps media in userspace even when codecs match; detect-DTMF covers in-band.
+/* detect-DTMF + force-transcoding: kernel forward relays RFC2833 without
+ * userspace, so DTMF-log-dest never fires. force-transcoding keeps media in
+ * userspace even when codecs match; detect-DTMF covers in-band.
+ * Do not set always-transcode: PCMA+TE-only SDP already matches, and
+ * always-transcode re-encodes every packet (poller CPU during prompts).
  * Dummy answer SDP also advertises telephone-event PT 120 (MicroSIP) + 101.
  * codec-strip-*: single G.711 PCMA toward phones — SIP SDP is also restricted
  * to PCMA+TE in b2bua rewrite (PJSUA must not advertise PCMU/G722). */
-#define CC_RTPENGINE_FLAGS           "replace-origin,replace-session-connection,ICE=remove,port-latching,detect-DTMF,force-transcoding,always-transcode,codec-strip-G722,codec-strip-opus,codec-strip-GSM,codec-strip-PCMU"
+#define CC_RTPENGINE_FLAGS           "replace-origin,replace-session-connection,ICE=remove,port-latching,detect-DTMF,force-transcoding,codec-strip-G722,codec-strip-opus,codec-strip-GSM,codec-strip-PCMU"
 #define CC_RTPENGINE_DTMF_PORT       22223
 #define CC_RTPENGINE_MEDIA_DIR       ""
 

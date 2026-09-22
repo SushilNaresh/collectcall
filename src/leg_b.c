@@ -426,6 +426,9 @@ static void on_accept(pjsua_call_id call_b, cc_session_t *session)
     PJ_LOG(3, (THIS_FILE, "[CALL-CONNECTED] callId=%s", call_id));
     PJ_LOG(3, (THIS_FILE, "[DTMF] accept media transition queued outside callback"));
 
+    /* Collect DTMF done — drop B discard sink (stop DISCARD load). */
+    cc_rtpengine_dtmf_sink_detach(session, 0, "digit-1-accept");
+
     if (!spawn_accept_transition(session, call_a, call_b))
         PJ_LOG(1, (THIS_FILE, "[ERROR] accept transition post failed — call will not bridge"));
 }
@@ -513,6 +516,9 @@ static void on_reject_mapped(pjsua_call_id call_b,
         PJ_LOG(3, (THIS_FILE, "[VOICE] Stop B collect prompt"));
         cc_stop_wav(player_b, PJSUA_INVALID_ID);
     }
+
+    /* Collect DTMF window over — drop B discard sink before A treatment/MCA. */
+    cc_rtpengine_dtmf_sink_detach(session, 0, "reject");
 
     /* Collect phase over — A must hear its treatment prompt and be able
      * to send DTMF again. */

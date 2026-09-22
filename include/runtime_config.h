@@ -17,7 +17,9 @@ typedef enum {
     CC_MEDIA_MODE_UPDATE = 0,
     CC_MEDIA_MODE_REINVITE,
     CC_MEDIA_MODE_LOCAL_BRIDGE,
-    CC_MEDIA_MODE_RTPENGINE
+    CC_MEDIA_MODE_RTPENGINE,
+    /** RE for collect prompts/DTMF; SIP UPDATE hairpin after B accepts. */
+    CC_MEDIA_MODE_RTPENGINE_UPDATE
 } cc_media_mode_t;
 
 const char *cc_cfg_local_host(void);
@@ -50,7 +52,40 @@ const char *cc_cfg_user_agent(void);
 
 cc_media_mode_t cc_cfg_media_mode(void);
 const char     *cc_cfg_media_mode_name(void);
+/** True for update and rtpengine_update — post-accept hairpin + silence-after-ack. */
 int             cc_cfg_media_uses_update(void);
+/** True only for pure rtpengine — conversation stays on RE (no UPDATE). */
+int             cc_cfg_media_stays_on_rtpengine(void);
+/**
+ * Lab/ops flag CC_RTPENGINE_UPDATE_TIMEOUT_DELETE (default 0).
+ * Meaningful for update and rtpengine_update hairpin ack watchdog:
+ *   0 = rtpengine_update: stay on RE if 0 acks (partial ack → delete RE);
+ *       update: fallback local bridge
+ *   1 = hairpin not successful → delete RE (if any) and drop the call
+ *       (whitelist and non-whitelist alike)
+ */
+int             cc_cfg_rtpengine_update_timeout_delete(void);
+/**
+ * CC_RTPENGINE_ONESIDED (default 1 when unset).
+ * 1 = publish A + create/create-answer B; connect (or hairpin) only on allow.
+ * 0 = legacy offer + dummy answer.
+ */
+int             cc_cfg_rtpengine_onesided(void);
+
+/**
+ * CC_RTPENGINE_B_CREATE_ANSWER (default 0 when unset; onesided only).
+ * 0 = ng "publish" B (pre-create-answer / without create answer).
+ * 1 = B 200 → ng "create answer" + discard subscribe sink.
+ */
+int             cc_cfg_rtpengine_b_create_answer(void);
+
+/**
+ * CC_RTPENGINE_DTMF_STAMP (default 0). Onesided only: after publish A, send a
+ * disposable ng offer so RE 26.2 sets call->dtmf_log_dest. Prefer 0 with a
+ * dedicated RE and rtpengine.conf `dtmf-log-dest=…` (no extra port pair).
+ * Set 1 only when conf has no global dest.
+ */
+int             cc_cfg_rtpengine_dtmf_stamp(void);
 
 const char *cc_cfg_rtpengine_host(void);
 int         cc_cfg_rtpengine_port(void);

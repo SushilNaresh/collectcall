@@ -134,6 +134,7 @@ int main(void)
     /* Wire global callbacks */
     ua_cfg.cb.on_incoming_call    = cc_on_incoming_call;
     ua_cfg.cb.on_call_state       = cc_on_call_state;
+    ua_cfg.cb.on_call_tsx_state   = cc_on_call_tsx_state;
     ua_cfg.cb.on_call_media_state = cc_on_call_media_state;
     ua_cfg.cb.on_call_sdp_created = cc_on_call_sdp_created;
 
@@ -299,12 +300,23 @@ int main(void)
     PJ_LOG(3, (THIS_FILE,
                "[CONFIG] media_mode=%s",
                cc_cfg_media_mode_name()));
+    if (cc_cfg_media_uses_update()) {
+        PJ_LOG(3, (THIS_FILE,
+                   "[CONFIG] %s TIMEOUT_DELETE=%d "
+                   "(0=stay-on-RE/bridge fallback; 1=drop call if hairpin fails)",
+                   cc_cfg_media_mode_name(),
+                   cc_cfg_rtpengine_update_timeout_delete()));
+    }
     if (cc_rtpengine_enabled()) {
         PJ_LOG(3, (THIS_FILE,
-                   "[CONFIG] rtpengine ng=%s:%d timeout_ms=%d flags=%s dtmf_dest=%s media_dir=%s",
+                   "[CONFIG] rtpengine ng=%s:%d timeout_ms=%d onesided=%d "
+                   "b_create_answer=%d dtmf_stamp=%d flags=%s dtmf_dest=%s media_dir=%s",
                    cc_cfg_rtpengine_host(),
                    cc_cfg_rtpengine_port(),
                    cc_cfg_rtpengine_timeout_ms(),
+                   cc_cfg_rtpengine_onesided(),
+                   cc_cfg_rtpengine_b_create_answer(),
+                   cc_cfg_rtpengine_dtmf_stamp(),
                    cc_cfg_rtpengine_flags(),
                    cc_cfg_rtpengine_dtmf_dest(),
                    cc_cfg_rtpengine_media_dir()[0] ? cc_cfg_rtpengine_media_dir() : "(local realpath)"));

@@ -334,7 +334,9 @@ void leg_a_advertise_rtpengine_if_ready(cc_session_t *session)
         since_offer = t0 - session->a_offer_done_ms;
     if (session->a_confirmed_ms > 0)
         since_confirmed = t0 - session->a_confirmed_ms;
-    if (session->torn_down || call_a == PJSUA_INVALID_ID) {
+    /* Incomplete dial sets torn_down before media; still need RE advertise. */
+    if (call_a == PJSUA_INVALID_ID ||
+        (session->torn_down && !session->a_pending_incomplete)) {
         CC_SESSION_UNLOCK(session);
         return;
     }
@@ -609,6 +611,24 @@ void leg_a_on_media_state(pjsua_call_id call_id, cc_session_t *session)
 
     CC_SESSION_LOCK(session);
     /*
+     * Incomplete dial: answer happened on INVITE before RE/media existed.
+     * Play 4.2 only once A is CONFIRMED and RTPengine (if any) is ready.
+     */
+    if (session->a_pending_incomplete && !session->a_treatment_running &&
+        session->call_a == call_id)
+    {
+        session->a_pending_incomplete = 0;
+        session->a_prompt_starting = 0;
+        CC_SESSION_UNLOCK(session);
+        PJ_LOG(3, (THIS_FILE,
+                   "[VOICE] A incomplete-number prompt now that media ready "
+                   "call=%d", call_id));
+        leg_a_play_prompt_then_hangup(session,
+                                      CC_PROMPT_INCOMPLETE_NUMBER,
+                                      PJSIP_SC_NOT_FOUND);
+        return;
+    }
+    /*
      * Do not block on torn_down alone: ineligible sets torn_down before
      * treatment, but A still needs WAITING (1.1) before 1.45. Skip only when
      * treatment already owns the A prompt path.
@@ -835,6 +855,15 @@ void leg_a_play_prompt_then_hangup(cc_session_t *session,
     const char *path = cc_prompt_get_path(tag);
     int b_started = 0;
 
+    /* Incomplete number: play 4.2 only (no WAITING 1.1 beforehand). */
+    if (tag == CC_PROMPT_INCOMPLETE_NUMBER) {
+        PJ_LOG(3, (THIS_FILE,
+                   "[VOICE] Play A prompt=%s then hangup (immediate): %s",
+                   tag_name, path));
+        spawn_wav_hangup(session, path, code, PJSUA_INVALID_ID, 0);
+        return;
+    }
+
     CC_SESSION_LOCK(session);
     /* b_leg_started is set only after ELIGIBLE arms B originate — not at
      * validation start — so ineligible during 1.1 still defers treatment. */
@@ -883,6 +912,67 @@ void leg_a_play_prompt_then_hangup(cc_session_t *session,
 
 /* ── MCA flow: play UNAVAILABLE, wait for A DTMF 1, then MCA API ─────────── */
 
+void leg_a_renegotiate_prompt_direction(cc_session_t *session, int dir)
+{
+    pjsua_call_id call_a;
+    pjsua_msg_data msg_data;
+    pj_status_t status;
+    pjsua_call_info ci;
+    const char *dir_str;
+
+    if (!session || !cc_rtpengine_enabled())
+        return;
+    if (dir != 1 && dir != 2)
+        return;
+
+    dir_str = (dir == 1) ? "sendonly" : "sendrecv";
+
+    CC_SESSION_LOCK(session);
+    session->a_prompt_dir = dir;
+    call_a = session->call_a;
+    if (call_a == PJSUA_INVALID_ID || session->torn_down ||
+        session->media_bypassed ||
+        session->update_a_pending || session->update_a_sent ||
+        session->reinvite_a_pending || session->a_prompt_dir_pending)
+    {
+        CC_SESSION_UNLOCK(session);
+        PJ_LOG(3, (THIS_FILE,
+                   "[SDP] A prompt-dir=%s skipped (busy/leave/gone)",
+                   dir_str));
+        return;
+    }
+    session->a_prompt_dir_pending = 1;
+    CC_SESSION_UNLOCK(session);
+
+    if (pjsua_call_get_info(call_a, &ci) == PJ_SUCCESS &&
+        ci.state != PJSIP_INV_STATE_CONFIRMED)
+    {
+        CC_SESSION_LOCK(session);
+        session->a_prompt_dir_pending = 0;
+        CC_SESSION_UNLOCK(session);
+        PJ_LOG(2, (THIS_FILE,
+                   "[SDP] A prompt-dir=%s deferred — call state=%d",
+                   dir_str, (int)ci.state));
+        return;
+    }
+
+    pjsua_msg_data_init(&msg_data);
+    status = pjsua_call_reinvite(call_a, 0, &msg_data);
+    if (status != PJ_SUCCESS) {
+        CC_SESSION_LOCK(session);
+        session->a_prompt_dir_pending = 0;
+        CC_SESSION_UNLOCK(session);
+        PJ_LOG(1, (THIS_FILE,
+                   "[SDP] A prompt-dir=%s re-INVITE failed status=%d",
+                   dir_str, status));
+        return;
+    }
+
+    PJ_LOG(3, (THIS_FILE,
+               "[SDP] A prompt-dir re-INVITE sent direction=%s (RE ports)",
+               dir_str));
+}
+
 void leg_a_play_mca_wait(cc_session_t *session, cc_prompt_tag_t prompt_tag)
 {
     cc_event_t ev;
@@ -895,6 +985,9 @@ void leg_a_play_mca_wait(cc_session_t *session, cc_prompt_tag_t prompt_tag)
     /* A now needs both its own audio path and its DTMF: if the collect
      * phase left A's media blocked, digit 1 would never arrive. */
     cc_rtpengine_unblock_media(session);
+
+    /* Restore sendrecv so A can send RFC2833 during MCA window. */
+    leg_a_renegotiate_prompt_direction(session, 2);
 
     old_player = take_a_waiting_prompt(session, &wait_ms, "mca-wait");
     (void)wait_ms;
@@ -917,6 +1010,9 @@ void leg_a_play_mca_wait(cc_session_t *session, cc_prompt_tag_t prompt_tag)
     session->mca_decided = 0;
     call_a = session->call_a;
     CC_SESSION_UNLOCK(session);
+
+    /* A DTMF only during MCA wait — attach discard sink for this window. */
+    cc_rtpengine_dtmf_sink_attach(session, 1, "mca-wait-start");
 
     path = cc_prompt_get_path(prompt_tag);
     PJ_LOG(3, (THIS_FILE,
@@ -979,6 +1075,7 @@ void leg_a_play_mca_wait(cc_session_t *session, cc_prompt_tag_t prompt_tag)
             pid = session->player_a;
             session->player_a = PJSUA_INVALID_ID;
             CC_SESSION_UNLOCK(session);
+            cc_rtpengine_dtmf_sink_detach(session, 1, "mca-timer-arm-failed");
             if (pid != PJSUA_INVALID_ID)
                 cc_stop_wav(pid, PJSUA_INVALID_ID);
             PJ_LOG(1, (THIS_FILE, "[ERROR] MCA timeout timer not armed — hangup A"));
@@ -1017,6 +1114,9 @@ void leg_a_on_dtmf_mca(pjsua_call_id call_id, int digit, cc_session_t *session)
     session->mca_waiting = 0;
     call_a = session->call_a;
     CC_SESSION_UNLOCK(session);
+
+    /* MCA digit claimed — drop A discard sink before follow-up treatment. */
+    cc_rtpengine_dtmf_sink_detach(session, 1, "mca-digit");
 
     memset(&ev, 0, sizeof(ev));
     ev.type    = CC_EV_MCA_RESOLVE;

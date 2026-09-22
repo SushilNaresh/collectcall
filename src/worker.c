@@ -915,6 +915,9 @@ static void ev_mca_wait(cc_event_t *ev)
     if (decided)
         return;
 
+    /* MCA DTMF window expired — drop A discard sink. */
+    cc_rtpengine_dtmf_sink_detach(s, 1, "mca-timeout");
+
     take = mca_take_player_a(s, PJSUA_INVALID_ID);
     if (take != PJSUA_INVALID_ID)
         cc_stop_wav(take, PJSUA_INVALID_ID);
@@ -942,6 +945,9 @@ static void ev_mca_resolve(cc_event_t *ev)
     decided = s->mca_decided;
     s->mca_waiting = 0;
     CC_SESSION_UNLOCK(s);
+
+    /* Safety: detach if digit path missed it (e.g. duplicate resolve). */
+    cc_rtpengine_dtmf_sink_detach(s, 1, "mca-resolve-safety");
 
     take = mca_take_player_a(s, PJSUA_INVALID_ID);
     if (take != PJSUA_INVALID_ID)
@@ -1055,7 +1061,11 @@ static void ev_b_prompt_start(cc_event_t *ev)
      */
     if (cc_rtpengine_enabled()) {
         cc_rtpengine_stop_play(session, 0);
-        cc_rtpengine_block_media(session);
+        /* Onesided: no A↔B bridge until connect — block media not needed. */
+        if (!cc_cfg_rtpengine_onesided())
+            cc_rtpengine_block_media(session);
+        /* B DTMF window: discard sink only while collect prompt / digits. */
+        cc_rtpengine_dtmf_sink_attach(session, 0, "collect-prompt-start");
     }
 
     pid = cc_start_wav(call_id, path, PJ_FALSE);
@@ -1095,8 +1105,11 @@ static void ev_b_prompt_start(cc_event_t *ev)
             }
         }
         leg_b_start_dtmf_timer(session);
-    } else if (pid != PJSUA_INVALID_ID) {
-        cc_stop_wav(pid, PJSUA_INVALID_ID);
+    } else {
+        if (cc_rtpengine_enabled())
+            cc_rtpengine_dtmf_sink_detach(session, 0, "collect-prompt-start-failed");
+        if (pid != PJSUA_INVALID_ID)
+            cc_stop_wav(pid, PJSUA_INVALID_ID);
     }
 
     return;
@@ -1443,8 +1456,14 @@ static void ev_accept_bridge(cc_event_t *ev)
             cc_stop_wav(pb, PJSUA_INVALID_ID);
     }
 
-    /* Collect phase over — resume A -> B forwarding before bridging. */
-    cc_rtpengine_unblock_media(s);
+    /*
+     * Legacy offer/answer: unblock A→B only when we stay on RE (pure
+     * rtpengine connect). For rtpengine_update / update hairpin, do NOT
+     * unblock first — that opens A↔B on RE while B hairpin may still 404
+     * (voice leak after digit-1). Onesided never blocked; this is a no-op.
+     */
+    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE)
+        cc_rtpengine_unblock_media(s);
 
     if (accept_is_stale(s, call_a, call_b)) {
         PJ_LOG(3, (THIS_FILE, "[ACCEPT] phase3 stale — abort"));
@@ -1469,6 +1488,9 @@ static void ev_accept_bridge(cc_event_t *ev)
     if (s->call_connected_ts == 0)
         s->call_connected_ts = s->b_prompt_start_ts > 0
                                ? s->b_prompt_start_ts : time(NULL);
+    /* Talk path: both legs sendrecv (A may still be wait-phase sendonly). */
+    s->a_prompt_dir = 2;
+    s->b_prompt_dir = 2;
     CC_SESSION_UNLOCK(s);
 
     /* Bridge / UPDATE */
@@ -1484,21 +1506,62 @@ static void ev_accept_bridge(cc_event_t *ev)
             leg_b_send_reinvite_bypass(s);
         } else if (mode == CC_MEDIA_MODE_RTPENGINE) {
             /*
-             * Both legs already advertise RTPengine from offer/answer (and
-             * A re-INVITE if A-facing ports moved). Post-accept UPDATEs are
-             * redundant and collide with that re-INVITE under load
-             * (PJ_EINVALIDOP / retry storms). Just stay on RTPengine.
+             * Onesided: connect A↔B only on allow. Legacy offer/answer already
+             * bridged at answer time — stay on RE, no post-accept UPDATE.
+             * Restore A sendrecv before connect so A can talk (wait was sendonly).
              */
-            PJ_LOG(3, (THIS_FILE,
-                       "[MEDIA-MODE] rtpengine: skip UPDATE — media already on "
-                       "RTPengine (call_a=%d call_b=%d)",
-                       call_a, call_b));
+            leg_a_renegotiate_prompt_direction(s, 2);
+            if (cc_cfg_rtpengine_onesided()) {
+                pj_status_t cst = cc_rtpengine_connect_ab(s);
+                PJ_LOG(3, (THIS_FILE,
+                           "[MEDIA-MODE] rtpengine: onesided connect status=%d "
+                           "(call_a=%d call_b=%d)",
+                           cst, call_a, call_b));
+            } else {
+                PJ_LOG(3, (THIS_FILE,
+                           "[MEDIA-MODE] rtpengine: skip UPDATE — media already on "
+                           "RTPengine (call_a=%d call_b=%d)",
+                           call_a, call_b));
+            }
             cc_silence_call(call_a);
             cc_silence_call(call_b);
-        } else {
-            PJ_LOG(3, (THIS_FILE, "[MEDIA-MODE] update: sending SIP UPDATEs"));
-            leg_a_send_update_bypass(call_a, s);
-            leg_b_send_update_bypass(call_b, s);
+        } else if (mode == CC_MEDIA_MODE_RTPENGINE_UPDATE ||
+                   mode == CC_MEDIA_MODE_UPDATE) {
+            /*
+             * Leave B2BUA (+ RE for rtpengine_update) after accept via hairpin.
+             * Prefer UPDATE only when Allow listed it; otherwise re-INVITE
+             * (Linphone/Zoiper often 405 UPDATE). Whitelist uses the same path.
+             */
+            int a_upd = 0, b_upd = 0;
+
+            CC_SESSION_LOCK(s);
+            a_upd = s->a_update_allowed;
+            b_upd = s->b_update_allowed;
+            CC_SESSION_UNLOCK(s);
+
+            PJ_LOG(3, (THIS_FILE,
+                       "[MEDIA-MODE] %s: hairpin leave path "
+                       "A=%s B=%s call_a=%d call_b=%d "
+                       "rtp_a=%s:%d rtp_b=%s:%d "
+                       "(B first — A after B 200)",
+                       cc_cfg_media_mode_name(),
+                       a_upd ? "UPDATE" : "re-INVITE",
+                       b_upd ? "UPDATE" : "re-INVITE",
+                       call_a, call_b,
+                       s->rtp_a.ip, s->rtp_a.port,
+                       s->rtp_b.ip, s->rtp_b.port));
+
+            /*
+             * Serialize hairpin: B first. If B fails (lab GRUU 404 on UPDATE),
+             * A must stay on RE — parallel A re-INVITE to B's phone RTP lets
+             * B hear A while B is still on RE (pcap / MEDIA_BYPASS_FAILED).
+             * A starts from on_call_media_state when update_b_acked.
+             */
+            if (b_upd)
+                leg_b_send_update_bypass(call_b, s);
+            else
+                leg_b_send_reinvite_bypass(s);
+            (void)a_upd;
         }
     }
 
@@ -1639,7 +1702,12 @@ static void cc_maybe_arm_update_ack_watchdog(cc_session_t *s,
     CC_SESSION_LOCK(s);
     a_sent = s->update_a_sent || s->reinvite_a_pending;
     b_sent = s->update_b_sent || s->reinvite_b_pending;
-    if (a_sent && b_sent &&
+    /*
+     * Serialized hairpin sends B first; arm as soon as B is on the wire so a
+     * GRUU/404 B failure still hits UPDATE-WD (A may never be sent).
+     * Parallel path still has both sent before arm in practice.
+     */
+    if (b_sent &&
         !s->media_bypassed &&
         !s->torn_down &&
         s->accepted &&
@@ -1654,6 +1722,8 @@ static void cc_maybe_arm_update_ack_watchdog(cc_session_t *s,
 
     if (!need_watchdog)
         return;
+
+    (void)a_sent;
 
     memset(&ev, 0, sizeof(ev));
     ev.type    = CC_EV_UPDATE_ACK_WATCHDOG;
@@ -1671,8 +1741,15 @@ static void cc_maybe_arm_update_ack_watchdog(cc_session_t *s,
     }
 
     PJ_LOG(3, (THIS_FILE,
-               "[UPDATE-WD] watchdog armed at send path — fallback to bridge if no 200 OK in %dms",
-               CC_UPDATE_ACK_TIMEOUT_MS));
+               "[UPDATE-WD] watchdog armed at send path — fallback if no 200 OK in %dms%s",
+               CC_UPDATE_ACK_TIMEOUT_MS,
+               cc_cfg_media_uses_update()
+                   ? (cc_cfg_rtpengine_update_timeout_delete()
+                          ? " (TIMEOUT_DELETE=1 drop if hairpin fails)"
+                          : (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE
+                                 ? " (rtpengine_update stay-on-RE if 0 acks)"
+                                 : " (update local bridge if fail)"))
+                   : " (local bridge)"));
 }
 
 /* Returns:
@@ -1684,6 +1761,12 @@ static void cc_maybe_arm_update_ack_watchdog(cc_session_t *s,
 static int rtpengine_wait_ready(cc_event_t *ev, cc_session_t *s, const char *tag)
 {
     if (!cc_rtpengine_enabled())
+        return 0;
+    /*
+     * rtpengine_update hairpin must advertise phone RTP, not RE ports.
+     * Do not short-circuit to "arm UPDATE" just because RE is ready.
+     */
+    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE)
         return 0;
     if (cc_rtpengine_ready(s)) {
         PJ_LOG(3, (THIS_FILE, "[%s] RTPengine ready for SDP rewrite", tag));
@@ -1703,6 +1786,12 @@ static int rtpengine_wait_ready(cc_event_t *ev, cc_session_t *s, const char *tag
 static int rewrite_ep_ready(cc_session_t *s, int for_a_leg)
 {
     cc_rtp_ep_t ep;
+    /* Hairpin / update: peer phone RTP is authoritative. */
+    if (cc_cfg_media_uses_update()) {
+        if (for_a_leg)
+            return s->rtp_b.valid && s->rtp_b.port != 0;
+        return s->rtp_a.valid && s->rtp_a.port != 0;
+    }
     if (cc_rtpengine_sdp_target(s, for_a_leg, &ep))
         return 1;
     return for_a_leg ? (s->rtp_b.port != 0) : (s->rtp_a.port != 0);
@@ -1724,7 +1813,7 @@ static void ev_update_a_bypass(cc_event_t *ev)
     pjsua_msg_data msg_data;
     pj_status_t    status;
 
-    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE) {
+    if (cc_cfg_media_stays_on_rtpengine()) {
         PJ_LOG(3, (THIS_FILE,
                    "[A] UPDATE bypass skipped — rtpengine mode (no hairpin UPDATE)"));
         return;
@@ -1738,6 +1827,18 @@ static void ev_update_a_bypass(cc_event_t *ev)
     ri_active = s->b_reinvite_active;
     torn = s->torn_down || s->call_a != call_a || s->call_b != call_b;
     cached_b = s->rtp_b;
+    if (!torn && (s->media_bypassed || s->update_a_acked ||
+                  (s->a_leave_tx_armed && s->update_a_sent)))
+    {
+        int bypassed = s->media_bypassed;
+        int acked = s->update_a_acked;
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(3, (THIS_FILE,
+                   "[A] UPDATE bypass skipped — leave already done/in-flight "
+                   "(bypassed=%d acked=%d)",
+                   bypassed, acked));
+        return;
+    }
     CC_SESSION_UNLOCK(s);
 
     if (torn) return;
@@ -1751,6 +1852,21 @@ static void ev_update_a_bypass(cc_event_t *ev)
             PJ_LOG(1, (THIS_FILE, "[A] UPDATE skipped: B-leg not CONFIRMED"));
             return;
         }
+    }
+
+    /*
+     * rtpengine_update: phone RTP was stashed from original SDP while media
+     * was on RE — PJSUA will not see live remote RTP. Prefer the stash.
+     * Pure update mode: fall through to live/cached learn + optional RE wait.
+     */
+    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE &&
+        cached_b.valid && cached_b.port != 0)
+    {
+        rtp_b = cached_b;
+        PJ_LOG(3, (THIS_FILE,
+                   "[A] using stashed B phone RTP %s:%d (rtpengine_update)",
+                   rtp_b.ip, rtp_b.port));
+        goto arm_a_update;
     }
 
     {
@@ -1790,11 +1906,25 @@ static void ev_update_a_bypass(cc_event_t *ev)
 
 arm_a_update:
     CC_SESSION_LOCK(s);
-    if (s->call_a == call_a && s->call_b == call_b && !s->torn_down) {
-        if (rtp_b.port != 0)
-            s->rtp_b = rtp_b;
-        s->update_a_pending = 1;
+    if (s->torn_down || s->call_a != call_a || s->call_b != call_b ||
+        s->media_bypassed || s->update_a_acked)
+    {
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(3, (THIS_FILE,
+                   "[A] UPDATE arm skipped — session left or leave complete"));
+        return;
     }
+    /* Single in-flight A leave UPDATE (duplicate worker posts no-op). */
+    if (s->a_leave_tx_armed) {
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(3, (THIS_FILE,
+                   "[A] UPDATE arm skipped — A leave UPDATE already armed/sent"));
+        return;
+    }
+    s->a_leave_tx_armed = 1;
+    if (rtp_b.port != 0)
+        s->rtp_b = rtp_b;
+    s->update_a_pending = 1;
     CC_SESSION_UNLOCK(s);
     PJ_LOG(3, (THIS_FILE, "[A] UPDATE rewrite armed"));
 
@@ -1808,6 +1938,7 @@ arm_a_update:
         PJ_LOG(3, (THIS_FILE, "[A] SIP UPDATE sent"));
     } else {
         s->update_a_pending = 0;
+        s->a_leave_tx_armed = 0; /* allow 491/retry path to arm again */
         PJ_LOG(1, (THIS_FILE, "[A] SIP UPDATE failed: %d — retry path will handle", status));
     }
     CC_SESSION_UNLOCK(s);
@@ -1827,7 +1958,7 @@ static void ev_update_b_bypass(cc_event_t *ev)
     pjsua_msg_data msg_data;
     pj_status_t    status;
 
-    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE) {
+    if (cc_cfg_media_stays_on_rtpengine()) {
         PJ_LOG(3, (THIS_FILE,
                    "[B] UPDATE bypass skipped — rtpengine mode (no hairpin UPDATE)"));
         return;
@@ -1855,6 +1986,19 @@ static void ev_update_b_bypass(cc_event_t *ev)
 
     memset(&rtp_a, 0, sizeof(rtp_a));
     memset(&rtp_b, 0, sizeof(rtp_b));
+
+    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE &&
+        cached_a.valid && cached_a.port != 0 &&
+        cached_b.valid && cached_b.port != 0)
+    {
+        rtp_a = cached_a;
+        rtp_b = cached_b;
+        PJ_LOG(3, (THIS_FILE,
+                   "[B] using stashed phone RTP A=%s:%d B=%s:%d (rtpengine_update)",
+                   rtp_a.ip, rtp_a.port, rtp_b.ip, rtp_b.port));
+        goto arm_b_update;
+    }
+
     {
         int ng = rtpengine_wait_ready(ev, s, "B");
         if (ng == -1)
@@ -1935,7 +2079,7 @@ static void ev_reinvite_a_bypass(cc_event_t *ev)
     cc_session_t  *s      = ev->session;
     pjsua_call_id  call_a = ev->call_a;
     pjsua_call_id  call_b = ev->call_b;
-    cc_rtp_ep_t    rtp_a, rtp_b;
+    cc_rtp_ep_t    rtp_a, rtp_b, cached_a, cached_b;
     int            ri_active, torn;
     pjsua_msg_data msg_data;
     pj_status_t    status;
@@ -1943,6 +2087,16 @@ static void ev_reinvite_a_bypass(cc_event_t *ev)
     CC_SESSION_LOCK(s);
     ri_active = s->b_reinvite_active;
     torn = s->torn_down || s->call_a != call_a || s->call_b != call_b;
+    cached_a = s->rtp_a;
+    cached_b = s->rtp_b;
+    if (!torn && (s->media_bypassed || s->update_a_acked ||
+                  (s->a_leave_tx_armed && s->update_a_sent)))
+    {
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(3, (THIS_FILE,
+                   "[A] re-INVITE bypass skipped — leave already done/in-flight"));
+        return;
+    }
     CC_SESSION_UNLOCK(s);
 
     if (torn) return;
@@ -1960,6 +2114,23 @@ static void ev_reinvite_a_bypass(cc_event_t *ev)
 
     memset(&rtp_a, 0, sizeof(rtp_a));
     memset(&rtp_b, 0, sizeof(rtp_b));
+
+    /*
+     * rtpengine_update: phone RTP was stashed while media was on RE —
+     * PJSUA will not see live remote RTP. Prefer the stash (same as UPDATE).
+     */
+    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE &&
+        cached_b.valid && cached_b.port != 0)
+    {
+        rtp_b = cached_b;
+        if (cached_a.valid && cached_a.port != 0)
+            rtp_a = cached_a;
+        PJ_LOG(3, (THIS_FILE,
+                   "[A] re-INVITE using stashed B phone RTP %s:%d (rtpengine_update)",
+                   rtp_b.ip, rtp_b.port));
+        goto arm_a_reinvite;
+    }
+
     {
         int ng = rtpengine_wait_ready(ev, s, "A-REINVITE");
         if (ng == -1)
@@ -1998,13 +2169,26 @@ static void ev_reinvite_a_bypass(cc_event_t *ev)
 
 arm_a_reinvite:
     CC_SESSION_LOCK(s);
-    if (s->call_a == call_a && s->call_b == call_b && !s->torn_down) {
-        if (rtp_a.port != 0)
-            s->rtp_a = rtp_a;
-        if (rtp_b.port != 0)
-            s->rtp_b = rtp_b;
-        s->reinvite_a_pending = 1;
+    if (s->torn_down || s->call_a != call_a || s->call_b != call_b ||
+        s->media_bypassed || s->update_a_acked)
+    {
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(3, (THIS_FILE,
+                   "[A] re-INVITE arm skipped — session left or leave complete"));
+        return;
     }
+    if (s->a_leave_tx_armed) {
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(3, (THIS_FILE,
+                   "[A] re-INVITE arm skipped — A leave already armed/sent"));
+        return;
+    }
+    s->a_leave_tx_armed = 1;
+    if (rtp_a.port != 0)
+        s->rtp_a = rtp_a;
+    if (rtp_b.port != 0)
+        s->rtp_b = rtp_b;
+    s->reinvite_a_pending = 1;
     CC_SESSION_UNLOCK(s);
 
     PJ_LOG(3, (THIS_FILE, "[A] re-INVITE rewrite armed"));
@@ -2016,9 +2200,16 @@ arm_a_reinvite:
     if (status != PJ_SUCCESS) {
         CC_SESSION_LOCK(s);
         s->reinvite_a_pending = 0;
+        s->a_leave_tx_armed = 0;
         CC_SESSION_UNLOCK(s);
         PJ_LOG(1, (THIS_FILE, "[A] SIP re-INVITE failed: %d", status));
     } else {
+        /* Track hairpin ack the same way as UPDATE (pending cleared at SDP create). */
+        if (cc_cfg_media_uses_update()) {
+            CC_SESSION_LOCK(s);
+            s->update_a_sent = 1;
+            CC_SESSION_UNLOCK(s);
+        }
         PJ_LOG(3, (THIS_FILE, "[A] SIP re-INVITE sent"));
         cc_maybe_arm_update_ack_watchdog(s, call_a, call_b);
     }
@@ -2030,7 +2221,7 @@ static void ev_reinvite_b_bypass(cc_event_t *ev)
     cc_session_t  *s      = ev->session;
     pjsua_call_id  call_a = ev->call_a;
     pjsua_call_id  call_b = ev->call_b;
-    cc_rtp_ep_t    rtp_a, rtp_b;
+    cc_rtp_ep_t    rtp_a, rtp_b, cached_a, cached_b;
     int            ri_active, torn;
     pjsua_msg_data msg_data;
     pj_status_t    status;
@@ -2038,6 +2229,8 @@ static void ev_reinvite_b_bypass(cc_event_t *ev)
     CC_SESSION_LOCK(s);
     ri_active = s->b_reinvite_active;
     torn = s->torn_down || s->call_a != call_a || s->call_b != call_b;
+    cached_a = s->rtp_a;
+    cached_b = s->rtp_b;
     CC_SESSION_UNLOCK(s);
 
     if (torn) return;
@@ -2055,6 +2248,20 @@ static void ev_reinvite_b_bypass(cc_event_t *ev)
 
     memset(&rtp_a, 0, sizeof(rtp_a));
     memset(&rtp_b, 0, sizeof(rtp_b));
+
+    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE &&
+        cached_a.valid && cached_a.port != 0 &&
+        cached_b.valid && cached_b.port != 0)
+    {
+        rtp_a = cached_a;
+        rtp_b = cached_b;
+        PJ_LOG(3, (THIS_FILE,
+                   "[B] re-INVITE using stashed phone RTP A=%s:%d B=%s:%d "
+                   "(rtpengine_update)",
+                   rtp_a.ip, rtp_a.port, rtp_b.ip, rtp_b.port));
+        goto arm_b_reinvite;
+    }
+
     {
         int ng = rtpengine_wait_ready(ev, s, "B-REINVITE");
         if (ng == -1)
@@ -2116,6 +2323,11 @@ arm_b_reinvite:
         CC_SESSION_UNLOCK(s);
         PJ_LOG(1, (THIS_FILE, "[B] SIP re-INVITE failed: %d", status));
     } else {
+        if (cc_cfg_media_uses_update()) {
+            CC_SESSION_LOCK(s);
+            s->update_b_sent = 1;
+            CC_SESSION_UNLOCK(s);
+        }
         PJ_LOG(3, (THIS_FILE, "[B] SIP re-INVITE sent"));
         cc_maybe_arm_update_ack_watchdog(s, call_a, call_b);
     }
@@ -2379,6 +2591,8 @@ resume_bypass:
         s->update_b_retry_pending  = 0;
         s->update_a_retry_pending  = 0;
         s->update_ack_watchdog_started = 0;
+        s->a_hairpin_started     = 0;
+        s->a_leave_tx_armed      = 0;
         s->b_reinvite_active     = 0;
     }
     CC_SESSION_UNLOCK(s);
@@ -2655,6 +2869,8 @@ resume_bypass_a:
         s->update_b_retry_pending  = 0;
         s->update_a_retry_pending  = 0;
         s->update_ack_watchdog_started = 0;
+        s->a_hairpin_started     = 0;
+        s->a_leave_tx_armed      = 0;
         s->b_reinvite_active     = 0;
     }
     CC_SESSION_UNLOCK(s);
@@ -2678,7 +2894,7 @@ static void ev_update_a_retry(cc_event_t *ev)
     pjsua_call_id  call_a = ev->call_a;
     int skip;
 
-    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE) {
+    if (cc_cfg_media_stays_on_rtpengine()) {
         CC_SESSION_LOCK(s);
         s->update_a_retry_pending = 0;
         CC_SESSION_UNLOCK(s);
@@ -2695,6 +2911,10 @@ static void ev_update_a_retry(cc_event_t *ev)
 
     if (!skip) {
         PJ_LOG(3, (THIS_FILE, "[WORKER] retrying A-leg UPDATE after 491"));
+        CC_SESSION_LOCK(s);
+        s->update_a_sent = 0;
+        s->a_leave_tx_armed = 0; /* allow one more send */
+        CC_SESSION_UNLOCK(s);
         leg_a_send_update_bypass(call_a, s);
     }
 
@@ -2707,7 +2927,7 @@ static void ev_update_b_retry(cc_event_t *ev)
     pjsua_call_id  call_b = ev->call_b;
     int skip;
 
-    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE) {
+    if (cc_cfg_media_stays_on_rtpengine()) {
         CC_SESSION_LOCK(s);
         s->update_b_retry_pending = 0;
         CC_SESSION_UNLOCK(s);
@@ -2729,32 +2949,113 @@ static void ev_update_b_retry(cc_event_t *ev)
 
 /* CC_EV_UPDATE_ACK_WATCHDOG — one-shot delayed timeout (no worker sleep).
  * Armed with post_delayed(CC_UPDATE_ACK_TIMEOUT_MS). Early success clears
- * update_ack_watchdog_started elsewhere; this fire is a no-op if already bypassed. */
+ * update_ack_watchdog_started elsewhere; this fire is a no-op if already bypassed.
+ *
+ * CC_RTPENGINE_UPDATE_TIMEOUT_DELETE (update + rtpengine_update):
+ *   0 (default): rtpengine_update — 0 acks stay on RE; partial ack → drop
+ *                call (stops peer voice after one-sided leave); update —
+ *                local conf bridge fallback
+ *   1: hairpin not successful → delete RE (if any) and drop the call
+ *      (whitelist and non-whitelist alike)
+ */
 
 static void ev_update_ack_watchdog(cc_event_t *ev)
 {
     cc_session_t  *s      = ev->session;
     pjsua_call_id  call_a = ev->call_a;
     pjsua_call_id  call_b = ev->call_b;
-    int need_fallback = 0;
+    int need_bridge = 0;
+    int need_re_delete = 0;
+    int need_drop = 0;
+    int a_acked = 0, b_acked = 0;
+    int uses_hairpin = cc_cfg_media_uses_update();
+    int re_update = (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE);
+    int aggressive = uses_hairpin && cc_cfg_rtpengine_update_timeout_delete();
 
     CC_SESSION_LOCK(s);
     if (!s->media_bypassed && !s->torn_down && s->accepted &&
         s->call_a == call_a && s->call_b == call_b)
     {
-        PJ_LOG(2, (THIS_FILE,
-                   "[WORKER] UPDATE ack timeout %dms — fallback to bridge",
-                   CC_UPDATE_ACK_TIMEOUT_MS));
+        a_acked = s->update_a_acked;
+        b_acked = s->update_b_acked;
         s->update_a_sent = s->update_b_sent = 0;
         s->update_a_acked = s->update_b_acked = 0;
         s->update_a_pending = s->update_b_pending = 0;
         s->update_a_retry_pending = s->update_b_retry_pending = 0;
-        need_fallback = 1;
+        s->reinvite_a_pending = s->reinvite_b_pending = 0;
+
+        if (aggressive) {
+            need_drop = 1;
+            if (re_update)
+                need_re_delete = !s->rtpengine_deleted;
+            snprintf(s->final_status, sizeof(s->final_status), "FAILED");
+            snprintf(s->final_reason, sizeof(s->final_reason),
+                     "MEDIA_BYPASS_FAILED");
+            s->torn_down = 1;
+            PJ_LOG(2, (THIS_FILE,
+                       "[UPDATE-WD] timeout %dms %s TIMEOUT_DELETE=1 — "
+                       "hairpin failed (acks a=%d b=%d); dropping call%s",
+                       CC_UPDATE_ACK_TIMEOUT_MS,
+                       cc_cfg_media_mode_name(),
+                       a_acked, b_acked,
+                       need_re_delete ? " + deleting RE" : ""));
+        } else if (re_update) {
+            if (a_acked && b_acked) {
+                /* Should have bypassed already — treat as no-op. */
+                PJ_LOG(3, (THIS_FILE,
+                           "[UPDATE-WD] timeout %dms rtpengine_update "
+                           "both acked but not bypassed — deleting RE",
+                           CC_UPDATE_ACK_TIMEOUT_MS));
+                need_re_delete = !s->rtpengine_deleted;
+            } else if (a_acked || b_acked) {
+                /*
+                 * Partial leave (e.g. B re-INVITE 200, A GRUU 478): peer RTP
+                 * already flows. Drop — do not only delete RE and leave voice.
+                 */
+                need_drop = 1;
+                need_re_delete = !s->rtpengine_deleted;
+                snprintf(s->final_status, sizeof(s->final_status), "FAILED");
+                snprintf(s->final_reason, sizeof(s->final_reason),
+                         "MEDIA_BYPASS_FAILED");
+                s->torn_down = 1;
+                PJ_LOG(2, (THIS_FILE,
+                           "[UPDATE-WD] timeout %dms rtpengine_update "
+                           "partial ack a=%d b=%d — dropping call (stop peer voice)",
+                           CC_UPDATE_ACK_TIMEOUT_MS, a_acked, b_acked));
+            } else {
+                PJ_LOG(3, (THIS_FILE,
+                           "[UPDATE-WD] timeout %dms rtpengine_update "
+                           "0 acks — staying on RTPengine (no bridge, no delete)",
+                           CC_UPDATE_ACK_TIMEOUT_MS));
+            }
+        } else {
+            need_bridge = 1;
+            PJ_LOG(3, (THIS_FILE,
+                       "[UPDATE-WD] timeout %dms — fallback to local bridge",
+                       CC_UPDATE_ACK_TIMEOUT_MS));
+        }
     }
     s->update_ack_watchdog_started = 0;
     CC_SESSION_UNLOCK(s);
 
-    if (need_fallback)
+    if (need_re_delete) {
+        /* delete alone is enough; stop/query after TIMEOUT races cause
+         * Unknown call-ID floods when another path already tore RE down. */
+        cc_rtpengine_delete(s);
+    }
+    if (need_drop) {
+        if (cc_session_call_is_current(s, call_a, 1) ||
+            pjsua_call_is_active(call_a) == PJ_TRUE)
+            cc_safe_hangup(call_a, PJSIP_SC_INTERNAL_SERVER_ERROR);
+        if (cc_session_call_is_current(s, call_b, 0) ||
+            pjsua_call_is_active(call_b) == PJ_TRUE)
+            cc_safe_hangup(call_b, PJSIP_SC_INTERNAL_SERVER_ERROR);
+        cc_session_mark_end(s, "FAILED", "MEDIA_BYPASS_FAILED");
+    } else if (need_re_delete) {
+        cc_silence_call(call_a);
+        cc_silence_call(call_b);
+    }
+    if (need_bridge)
         cc_bridge_calls(call_a, call_b);
 }
 
@@ -2802,16 +3103,32 @@ static void ev_bypass_rtp_watchdog(cc_event_t *ev)
 
     if (ev->delay_ms >= CC_BYPASS_RTP_WATCHDOG_MS) {
         int do_fallback = 0;
+        int skip_clear = 0;
         CC_SESSION_LOCK(s);
+        /*
+         * Leave hairpin success must keep media_bypassed. Clearing it here
+         * re-arms UPDATE-WD failure semantics (TIMEOUT_DELETE drop). Peer RTP
+         * never increments PJSUA rtcp.rx after silence + phone hairpin.
+         */
         if (!s->torn_down && s->accepted && s->media_bypassed &&
             s->call_a == call_a && s->call_b == call_b)
         {
-            s->media_bypassed = s->update_a_sent = s->update_b_sent = 0;
-            s->update_a_acked = s->update_b_acked = 0;
-            do_fallback = 1;
+            if (cc_cfg_media_uses_update()) {
+                skip_clear = 1;
+            } else {
+                s->media_bypassed = s->update_a_sent = s->update_b_sent = 0;
+                s->update_a_acked = s->update_b_acked = 0;
+                do_fallback = 1;
+            }
         }
         CC_SESSION_UNLOCK(s);
-        if (do_fallback) {
+        if (skip_clear) {
+            PJ_LOG(3, (THIS_FILE,
+                       "[WORKER] bypass RTP watchdog: no local PJSUA RTP after "
+                       "%dms — expected after leave hairpin; keeping bypass "
+                       "(no bridge, no UPDATE-WD clear)",
+                       CC_BYPASS_RTP_WATCHDOG_MS));
+        } else if (do_fallback) {
             PJ_LOG(2, (THIS_FILE,
                        "[WORKER] no direct RTP after %dms — fallback to bridge",
                        CC_BYPASS_RTP_WATCHDOG_MS));

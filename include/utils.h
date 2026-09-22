@@ -126,6 +126,13 @@ pj_status_t cc_sdp_extract_rtp(const pjmedia_sdp_session *sdp,
                                 cc_rtp_ep_t *ep);
 
 /**
+ * Parse SDP text and store the phone's audio c=/m= into session->rtp_a
+ * (for_a=1) or session->rtp_b (for_a=0). Used by rtpengine_update hairpin.
+ */
+void cc_session_stash_phone_rtp_from_sdp(cc_session_t *session, int for_a,
+                                         const char *sdp_text);
+
+/**
  * Detect bypass mode from the SDP connection address.
  * Compares c= IP against CC_MGW_SUBNETS.
  */

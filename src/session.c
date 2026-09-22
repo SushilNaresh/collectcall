@@ -119,6 +119,7 @@ cc_session_t *cc_session_create(void)
     s->a_prompt_starting = 0;
     s->b_prompt_starting = 0;
     s->a_treatment_running = 0;
+    s->a_pending_incomplete = 0;
     s->mca_waiting = 0;
     s->mca_decided = 0;
     s->ring_timer_started = 0;
@@ -134,6 +135,14 @@ cc_session_t *cc_session_create(void)
     memset(&s->rtp_b, 0, sizeof(s->rtp_b));
     memset(&s->rtpengine_ep_a, 0, sizeof(s->rtpengine_ep_a));
     memset(&s->rtpengine_ep_b, 0, sizeof(s->rtpengine_ep_b));
+    s->rtpengine_pub_a = 0;
+    s->rtpengine_invite_b = 0;
+    s->rtpengine_pub_b = 0;
+    s->rtpengine_connected = 0;
+    s->rtpengine_a_te_pt = 0;
+    s->rtpengine_b_te_pt = 0;
+    s->rtpengine_a_sink_tag[0] = '\0';
+    s->rtpengine_b_sink_tag[0] = '\0';
     s->rtpengine_a_advertised = 0;
     s->rtpengine_a_answer_pending = 0;
     s->rtpengine_a_offer_pending = 0;
@@ -144,10 +153,18 @@ cc_session_t *cc_session_create(void)
     s->rtpengine_a_play_loop = 0;
     s->rtpengine_media_blocked = 0;
 
+    /* A wait/MOH: sendonly; B collect needs DTMF: sendrecv. */
+    s->a_prompt_dir = 1;
+    s->b_prompt_dir = 2;
+    s->a_prompt_dir_pending = 0;
+    s->b_prompt_dir_pending = 0;
+
     s->update_a_pending = 0;
     s->update_b_pending = 0;
     s->reinvite_a_pending = 0;
     s->reinvite_b_pending = 0;
+    s->a_hairpin_started = 0;
+    s->a_leave_tx_armed = 0;
 
     s->lock = (pthread_mutex_t *)malloc(sizeof(pthread_mutex_t));
     if (!s->lock) {
@@ -333,11 +350,13 @@ static void cc_session_invalidate_leg(cc_session_t *s,
         s->call_a = PJSUA_INVALID_ID;
         s->update_a_pending = 0;
         s->reinvite_a_pending = 0;
+        s->a_prompt_dir_pending = 0;
         invalidated = 1;
     } else if (!is_a_leg && s->call_b == call_id) {
         s->call_b = PJSUA_INVALID_ID;
         s->update_b_pending = 0;
         s->reinvite_b_pending = 0;
+        s->b_prompt_dir_pending = 0;
         invalidated = 1;
     }
     CC_SESSION_UNLOCK(s);

@@ -383,13 +383,22 @@ static cc_session_t *re_map_find(unsigned serial)
 
 int cc_rtpengine_enabled(void)
 {
-    return cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE;
+    cc_media_mode_t m = cc_cfg_media_mode();
+    return m == CC_MEDIA_MODE_RTPENGINE ||
+           m == CC_MEDIA_MODE_RTPENGINE_UPDATE;
 }
 
 int cc_rtpengine_ready(const cc_session_t *s)
 {
     if (!s || !cc_rtpengine_enabled())
         return 0;
+    if (s->rtpengine_deleted)
+        return 0;
+    if (cc_cfg_rtpengine_onesided()) {
+        /* A publish is enough for A play; ep_b comes from create/publish B. */
+        return s->rtpengine_pub_a && s->rtpengine_ep_a.valid &&
+               !s->rtpengine_deleted;
+    }
     return s->rtpengine_offered && s->rtpengine_answered &&
            s->rtpengine_ep_a.valid && s->rtpengine_ep_b.valid &&
            !s->rtpengine_deleted;
@@ -444,6 +453,11 @@ pj_status_t cc_rtpengine_init(void)
                host, cc_cfg_rtpengine_port(),
                cc_cfg_rtpengine_timeout_ms(),
                cc_cfg_rtpengine_dtmf_dest()));
+    PJ_LOG(3, (THIS_FILE,
+               "[RTPENGINE] DTMF sink policy=late-attach "
+               "B=collect-prompt-start A=mca-wait-start; "
+               "early-detach digit-1-accept|reject|mca-digit|mca-timeout|"
+               "connect|delete (not on publish)"));
     if (dtmf_listen_start() != 0) {
         PJ_LOG(1, (THIS_FILE,
                    "[RTPENGINE] DTMF listener failed on %s — "
@@ -470,15 +484,15 @@ void cc_rtpengine_shutdown(void)
     }
 }
 
-static void be_flags(be_buf_t *b)
+static void be_flags_extra(be_buf_t *b, const char *extra_flag)
 {
     const char *flags = cc_cfg_rtpengine_flags();
     char tmp[512];
     char *save = NULL;
     char *tok;
     int have_detect_dtmf = 0;
-    int have_always_transcode = 0;
     int have_force_transcoding = 0;
+    int have_extra = 0;
     int flag_count = 0;
 
     be_str(b, "flags");
@@ -508,20 +522,20 @@ static void be_flags(be_buf_t *b)
                 strcasecmp(tok, "detect DTMF") == 0 ||
                 strcasecmp(tok, "detect dtmf") == 0)
                 have_detect_dtmf = 1;
-            if (strcasecmp(tok, "always-transcode") == 0 ||
-                strcasecmp(tok, "always transcode") == 0)
-                have_always_transcode = 1;
             if (strcasecmp(tok, "force-transcoding") == 0 ||
                 strcasecmp(tok, "force transcoding") == 0)
                 have_force_transcoding = 1;
+            if (extra_flag && strcasecmp(tok, extra_flag) == 0)
+                have_extra = 1;
         }
         tok = strtok_r(NULL, ",", &save);
     }
     /*
      * Digits on the wire + detect-DTMF alone still yielded zero DTMF-log-dest
-     * notifies while streams were Kernelizing. always-transcode is not enough
-     * when both sides agree on codecs — inject force-transcoding so media
-     * stays in userspace and RFC2833 can be logged. detect-DTMF covers in-band.
+     * notifies while streams were Kernelizing. Inject force-transcoding so
+     * media stays in userspace and RFC2833 can be logged. detect-DTMF covers
+     * in-band. Do NOT inject always-transcode: with PCMA+TE-only SDP it
+     * re-encodes matching codecs and drives poller CPU during prompts.
      */
     if (!have_detect_dtmf) {
         be_str(b, "detect-DTMF");
@@ -531,21 +545,29 @@ static void be_flags(be_buf_t *b)
         be_str(b, "force-transcoding");
         flag_count++;
     }
-    if (!have_always_transcode) {
-        be_str(b, "always-transcode");
+    if (extra_flag && extra_flag[0] && !have_extra) {
+        be_str(b, extra_flag);
         flag_count++;
     }
     be_char(b, 'e');
 
-    PJ_LOG(4, (THIS_FILE, "[RTPENGINE] ng flags count=%d (%s)",
-               flag_count, flags ? flags : ""));
+    PJ_LOG(4, (THIS_FILE, "[RTPENGINE] ng flags count=%d (%s)%s%s",
+               flag_count, flags ? flags : "",
+               extra_flag && extra_flag[0] ? " +" : "",
+               extra_flag && extra_flag[0] ? extra_flag : ""));
+}
+
+static void be_flags(be_buf_t *b)
+{
+    be_flags_extra(b, NULL);
 }
 
 static int ng_transact(const char *req, size_t req_len,
                        const char *cookie, size_t cookie_len,
                        char *resp, size_t resp_cap, size_t *resp_len)
 {
-    char pkt[CC_NG_MAX_PKT];
+    char *pkt = NULL;
+    size_t pkt_need;
     ssize_t nsend, nrecv;
     int attempts;
     int sock;
@@ -555,7 +577,16 @@ static int ng_transact(const char *req, size_t req_len,
     sock = ng_sock_get();
     if (sock < 0)
         return -1;
-    if (cookie_len + 1 + req_len > sizeof(pkt))
+    pkt_need = cookie_len + 1 + req_len;
+    if (pkt_need > CC_NG_MAX_PKT)
+        return -1;
+
+    /*
+     * Heap: worker stacks are 256KB. Nesting create raw + flag2 req/resp +
+     * stack pkt (~4×65KB) overflows → SIGSEGV in ng_transact (core 2026-09-18).
+     */
+    pkt = (char *)malloc(pkt_need);
+    if (!pkt)
         return -1;
 
     memcpy(pkt, cookie, cookie_len);
@@ -563,8 +594,9 @@ static int ng_transact(const char *req, size_t req_len,
     memcpy(pkt + cookie_len + 1, req, req_len);
 
     /* No global lock — each thread uses its own socket. */
-    nsend = sendto(sock, pkt, cookie_len + 1 + req_len, 0,
+    nsend = sendto(sock, pkt, pkt_need, 0,
                    (struct sockaddr *)&g_dst, sizeof(g_dst));
+    free(pkt);
     if (nsend < 0) {
         PJ_LOG(1, (THIS_FILE, "[RTPENGINE] sendto failed: %s", strerror(errno)));
         return -1;
@@ -593,6 +625,60 @@ static int ng_transact(const char *req, size_t req_len,
     return -1;
 }
 
+/* ng_command* return: 0 ok, -1 error, -2 call already gone on RE (optional soft). */
+#define CC_NG_GONE  (-2)
+
+static int ng_reason_is_unknown_call(const char *reason, size_t rlen)
+{
+    /* RE 26.x: "Unknown call-ID" / older: "Unknown call-id" */
+    static const char prefix[] = "Unknown call";
+    size_t i;
+
+    if (!reason || rlen < sizeof(prefix) - 1)
+        return 0;
+    for (i = 0; i < sizeof(prefix) - 1; i++) {
+        char a = reason[i];
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b - 'A' + 'a');
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+static void cc_rtpengine_note_gone(cc_session_t *s)
+{
+    if (!s)
+        return;
+    CC_SESSION_LOCK(s);
+    if ((s->rtpengine_offered || s->rtpengine_pub_a) && !s->rtpengine_deleted) {
+        s->rtpengine_deleted = 1;
+        s->rtpengine_media_blocked = 0;
+        PJ_LOG(4, (THIS_FILE,
+                   "[RTPENGINE] marked deleted — RE already gone call-id=%s",
+                   s->rtpengine_call_id));
+    }
+    CC_SESSION_UNLOCK(s);
+}
+
+static int ng_command_flag2(const char *command,
+                            const char *call_id,
+                            const char *from_tag,
+                            const char *to_tag,
+                            const char *sdp,
+                            int with_flags,
+                            const char *flags_extra,
+                            char *sdp_out, size_t sdp_out_cap,
+                            char *raw_out, size_t raw_out_cap,
+                            const char *extra_flag,
+                            int soft_gone,
+                            const char *codec_accept,
+                            const char *codecs_offer,
+                            const char *media_echo);
+
 static int ng_command_flag(const char *command,
                            const char *call_id,
                            const char *from_tag,
@@ -601,10 +687,52 @@ static int ng_command_flag(const char *command,
                            int with_flags,
                            char *sdp_out, size_t sdp_out_cap,
                            char *raw_out, size_t raw_out_cap,
-                           const char *extra_flag)
+                           const char *extra_flag,
+                           int soft_gone)
 {
-    char req[CC_NG_MAX_PKT];
-    char resp[CC_NG_MAX_PKT];
+    return ng_command_flag2(command, call_id, from_tag, to_tag, sdp,
+                            with_flags, NULL, sdp_out, sdp_out_cap,
+                            raw_out, raw_out_cap, extra_flag, soft_gone,
+                            NULL, NULL, NULL);
+}
+
+/* Emit bencode list of strings from a comma-separated CSV. */
+static void be_str_list_csv(be_buf_t *b, const char *csv)
+{
+    char buf[160];
+    char *save = NULL;
+    char *tok;
+
+    snprintf(buf, sizeof(buf), "%s", csv);
+    be_char(b, 'l');
+    tok = strtok_r(buf, ",", &save);
+    while (tok) {
+        while (*tok == ' ' || *tok == '\t')
+            tok++;
+        if (*tok)
+            be_str(b, tok);
+        tok = strtok_r(NULL, ",", &save);
+    }
+    be_char(b, 'e');
+}
+
+static int ng_command_flag2(const char *command,
+                            const char *call_id,
+                            const char *from_tag,
+                            const char *to_tag,
+                            const char *sdp,
+                            int with_flags,
+                            const char *flags_extra,
+                            char *sdp_out, size_t sdp_out_cap,
+                            char *raw_out, size_t raw_out_cap,
+                            const char *extra_flag,
+                            int soft_gone,
+                            const char *codec_accept,
+                            const char *codecs_offer,
+                            const char *media_echo)
+{
+    char *req = NULL;
+    char *resp = NULL;
     char cookie[CC_NG_COOKIE_MAX];
     be_buf_t b;
     size_t resp_len = 0;
@@ -615,22 +743,56 @@ static int ng_command_flag(const char *command,
     size_t result_len;
     const char *val;
     size_t val_len;
+    int rc = -1;
 
     if (cc_rtpengine_init() != PJ_SUCCESS)
         return -1;
+
+    /* Heap — see ng_transact: 2×65KB stack here + pkt blew the 256KB worker. */
+    req = (char *)malloc(CC_NG_MAX_PKT);
+    resp = (char *)malloc(CC_NG_MAX_PKT);
+    if (!req || !resp) {
+        free(req);
+        free(resp);
+        return -1;
+    }
 
     seq = atomic_fetch_add_explicit(&g_cookie_seq, 1u, memory_order_relaxed);
     snprintf(cookie, sizeof(cookie), "cc%u-%u", (unsigned)getpid(), seq);
 
     b.buf = req;
     b.len = 0;
-    b.cap = sizeof(req);
+    b.cap = CC_NG_MAX_PKT;
     b.overflow = 0;
 
     /* Bencode keys in lexical order. */
     be_char(&b, 'd');
     be_str(&b, "call-id");
     be_str(&b, call_id);
+    /*
+     * codec dict (nested). Lexical subkeys: accept then offer.
+     *
+     * publish / create answer: codec.accept = PCMA + telephone-event
+     *   (play-out + RFC2833 → DTMF-log-dest).
+     *
+     * create: codec.offer = PCMA + telephone-event
+     *   Docs alias "codecs-offer" is NOT a top-level ng key on 26.2 —
+     *   unknown keys are ignored and create falls back to PCMU+PCMA only
+     *   (pcap 2026-09-17). Nested codec.offer populates flags->codec_offer.
+     */
+    if ((codec_accept && codec_accept[0]) || (codecs_offer && codecs_offer[0])) {
+        be_str(&b, "codec");
+        be_char(&b, 'd');
+        if (codec_accept && codec_accept[0]) {
+            be_str(&b, "accept");
+            be_str_list_csv(&b, codec_accept);
+        }
+        if (codecs_offer && codecs_offer[0]) {
+            be_str(&b, "offer");
+            be_str_list_csv(&b, codecs_offer);
+        }
+        be_char(&b, 'e');
+    }
     be_str(&b, "command");
     be_str(&b, command);
     if (with_flags) {
@@ -639,7 +801,7 @@ static int ng_command_flag(const char *command,
             be_str(&b, "DTMF-log-dest");
             be_str(&b, dtmf_dest);
         }
-        be_flags(&b);
+        be_flags_extra(&b, flags_extra);
     } else if (extra_flag && extra_flag[0]) {
         be_str(&b, "flags");
         be_char(&b, 'l');
@@ -649,6 +811,12 @@ static int ng_command_flag(const char *command,
     if (from_tag && from_tag[0]) {
         be_str(&b, "from-tag");
         be_str(&b, from_tag);
+    }
+    /* media-echo before sdp (lexical). blackhole/sinkhole keeps receive
+     * in userspace when RE applies it (dialogue/subscribe paths). */
+    if (media_echo && media_echo[0]) {
+        be_str(&b, "media-echo");
+        be_str(&b, media_echo);
     }
     if (sdp) {
         be_str(&b, "sdp");
@@ -662,15 +830,16 @@ static int ng_command_flag(const char *command,
 
     if (b.overflow) {
         PJ_LOG(1, (THIS_FILE, "[RTPENGINE] ng request overflow command=%s", command));
-        return -1;
+        goto out;
     }
 
-    if (ng_transact(req, b.len, cookie, strlen(cookie), resp, sizeof(resp), &resp_len) != 0)
-        return -1;
+    if (ng_transact(req, b.len, cookie, strlen(cookie), resp, CC_NG_MAX_PKT,
+                    &resp_len) != 0)
+        goto out;
 
     body = memchr(resp, ' ', resp_len);
     if (!body)
-        return -1;
+        goto out;
     body++;
     body_len = (size_t)(resp + resp_len - body);
 
@@ -682,7 +851,7 @@ static int ng_command_flag(const char *command,
 
     if (be_dict_get_str(body, body_len, "result", &result, &result_len) != 0) {
         PJ_LOG(1, (THIS_FILE, "[RTPENGINE] %s: missing result", command));
-        return -1;
+        goto out;
     }
     if (!(result_len == 2 && memcmp(result, "ok", 2) == 0)) {
         const char *reason = NULL;
@@ -693,26 +862,37 @@ static int ng_command_flag(const char *command,
             reason = result;
             rlen = result_len;
         }
+        if (soft_gone && ng_reason_is_unknown_call(reason, rlen)) {
+            PJ_LOG(4, (THIS_FILE,
+                       "[RTPENGINE] %s skipped — call already gone: %.*s",
+                       command, (int)rlen, reason ? reason : ""));
+            rc = CC_NG_GONE;
+            goto out;
+        }
         PJ_LOG(1, (THIS_FILE, "[RTPENGINE] %s failed: %.*s",
-                   command, (int)rlen, reason));
-        return -1;
+                   command, (int)rlen, reason ? reason : ""));
+        goto out;
     }
 
     if (sdp_out && sdp_out_cap) {
         if (be_dict_get_str(body, body_len, "sdp", &val, &val_len) != 0) {
             PJ_LOG(1, (THIS_FILE, "[RTPENGINE] %s: ok but no sdp", command));
-            return -1;
+            goto out;
         }
         if (val_len >= sdp_out_cap) {
             PJ_LOG(1, (THIS_FILE, "[RTPENGINE] %s: sdp too large (%zu)",
                        command, val_len));
-            return -1;
+            goto out;
         }
         memcpy(sdp_out, val, val_len);
         sdp_out[val_len] = '\0';
     }
 
-    return 0;
+    rc = 0;
+out:
+    free(req);
+    free(resp);
+    return rc;
 }
 
 static int ng_command(const char *command,
@@ -725,7 +905,98 @@ static int ng_command(const char *command,
                       char *raw_out, size_t raw_out_cap)
 {
     return ng_command_flag(command, call_id, from_tag, to_tag, sdp, with_flags,
-                           sdp_out, sdp_out_cap, raw_out, raw_out_cap, NULL);
+                           sdp_out, sdp_out_cap, raw_out, raw_out_cap, NULL, 0);
+}
+
+/** Like ng_command, but Unknown call-ID → CC_NG_GONE (no level-1 flood). */
+static int ng_command_soft_gone(const char *command,
+                                const char *call_id,
+                                const char *from_tag,
+                                const char *to_tag,
+                                const char *sdp,
+                                int with_flags,
+                                char *sdp_out, size_t sdp_out_cap,
+                                char *raw_out, size_t raw_out_cap)
+{
+    return ng_command_flag(command, call_id, from_tag, to_tag, sdp, with_flags,
+                           sdp_out, sdp_out_cap, raw_out, raw_out_cap, NULL, 1);
+}
+
+static int parse_sdp_endpoint(cc_session_t *s, const char *sdp_text, cc_rtp_ep_t *ep);
+static void rtpengine_dtmf_sink_attach(cc_session_t *s, int for_a_leg,
+                                       const char *reason);
+static void rtpengine_dtmf_sink_detach(cc_session_t *s, int for_a_leg,
+                                       const char *reason);
+static void rtpengine_dtmf_sink_detach_all(cc_session_t *s, const char *reason);
+
+/*
+ * RE 26.2 onesided bug: publish / create / create answer parse DTMF-log-dest into
+ * flags but never copy it to call->dtmf_log_dest. Only classic offer/answer does
+ * (call_offer_answer_ng). Without that, dtmf_do_logging() is false and digit RTP
+ * never emits UDP JSON — pcap 2026-09-17: PT 96 digit 1 on wire, zero :8061.
+ *
+ * Stamp via a disposable offer on a throwaway from-tag so A/B monologues stay
+ * untouched. Dest is applied to the call object before dialogue setup.
+ */
+static void stamp_dtmf_log_dest(cc_session_t *s)
+{
+    char call_id[128];
+    char stamp_tag[64];
+    char sdp[256];
+    const char *dest;
+
+    if (!s)
+        return;
+    if (!cc_cfg_rtpengine_dtmf_stamp()) {
+        PJ_LOG(3, (THIS_FILE,
+                   "[RTPENGINE] DTMF-log-dest stamp skipped "
+                   "(CC_RTPENGINE_DTMF_STAMP=0 — use rtpengine.conf "
+                   "dtmf-log-dest)"));
+        return;
+    }
+    dest = cc_cfg_rtpengine_dtmf_dest();
+    if (!dest || !dest[0])
+        return;
+
+    CC_SESSION_LOCK(s);
+    if (s->rtpengine_deleted || s->rtpengine_call_id[0] == '\0') {
+        CC_SESSION_UNLOCK(s);
+        return;
+    }
+    snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
+    snprintf(stamp_tag, sizeof(stamp_tag), "dtmf-%s",
+             s->rtpengine_from_tag[0] ? s->rtpengine_from_tag : "meta");
+    CC_SESSION_UNLOCK(s);
+
+    /* Minimal SDP — only needs to parse so offer reaches dtmf_log_dest assign.
+     * NOTE: this allocates an extra RE port pair until call delete — under
+     * load prefer global dtmf-log-dest + CC_RTPENGINE_DTMF_STAMP=0. */
+    snprintf(sdp, sizeof(sdp),
+             "v=0\r\n"
+             "o=- 0 0 IN IP4 127.0.0.1\r\n"
+             "s=dtmf-stamp\r\n"
+             "c=IN IP4 127.0.0.1\r\n"
+             "t=0 0\r\n"
+             "m=audio 9 RTP/AVP 8\r\n"
+             "a=rtpmap:8 PCMA/8000\r\n");
+
+    if (ng_command_flag2("offer", call_id, stamp_tag, NULL, sdp, 1,
+                         NULL, NULL, 0, NULL, 0, NULL, 0, NULL, NULL, NULL) == 0)
+    {
+        PJ_LOG(3, (THIS_FILE,
+                   "[RTPENGINE] DTMF-log-dest stamped via disposable offer "
+                   "call-id=%s tag=%s dest=%s",
+                   call_id, stamp_tag, dest));
+    } else {
+        /* Dest may still have been applied before dialogue error — log warn. */
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] DTMF-log-dest stamp offer not ok call-id=%s "
+                   "dest=%s — digits may stay silent on onesided (RE 26.2); "
+                   "if reason was 'Ran out of ports', free RE sessions / "
+                   "expand port-min/max or set CC_RTPENGINE_DTMF_STAMP=0 with "
+                   "global dtmf-log-dest",
+                   call_id, dest));
+    }
 }
 
 static int parse_sdp_endpoint(cc_session_t *s, const char *sdp_text, cc_rtp_ep_t *ep)
@@ -820,9 +1091,34 @@ int cc_rtpengine_copy_rdata_sdp(pjsip_rx_data *rdata, char *buf, size_t buflen)
 /*
  * Softphones (MicroSIP) answer telephone-event as PT 120. If the offer into
  * RTPengine only listed 101/98, RE rejects 120 as "stray" and DTMF logging
- * dies (DTMF output -1). Inject PT 120 into the audio m-line when missing.
+ * dies (DTMF output -1). Inject the requested TE PT into the audio m-line
+ * when that rtpmap is missing (default 120 for legacy offer/answer).
  */
-static int sdp_ensure_telephone_event_120(const char *in, char *out, size_t out_cap)
+static int sdp_parse_telephone_event_pt(const char *sdp)
+{
+    const char *p;
+
+    if (!sdp)
+        return 0;
+    p = sdp;
+    while ((p = strstr(p, "rtpmap:")) != NULL) {
+        int pt = 0;
+        p += 7;
+        if (*p < '0' || *p > '9')
+            continue;
+        while (*p >= '0' && *p <= '9') {
+            pt = pt * 10 + (*p - '0');
+            p++;
+        }
+        if (*p == ' ' && strncasecmp(p + 1, "telephone-event", 15) == 0 &&
+            pt >= 96 && pt <= 127)
+            return pt;
+    }
+    return 0;
+}
+
+static int sdp_ensure_telephone_event_pt(const char *in, char *out, size_t out_cap,
+                                         int te_pt)
 {
     const char *m;
     const char *m_end;
@@ -832,13 +1128,27 @@ static int sdp_ensure_telephone_event_120(const char *in, char *out, size_t out_
     size_t suffix_len;
     size_t need;
     char mline[512];
-    int has_120_in_m = 0;
+    char pt_token[8];
+    char ins1[64];
+    char ins2[48];
+    char rtpmap_needle[48];
+    int has_pt_in_m = 0;
     const char *p;
+    size_t pt_len;
 
     if (!in || !out || out_cap < 64)
         return -1;
+    if (te_pt < 96 || te_pt > 127)
+        te_pt = 120;
 
-    if (strstr(in, "rtpmap:120 telephone-event") != NULL) {
+    snprintf(pt_token, sizeof(pt_token), "%d", te_pt);
+    pt_len = strlen(pt_token);
+    snprintf(rtpmap_needle, sizeof(rtpmap_needle),
+             "rtpmap:%d telephone-event", te_pt);
+    snprintf(ins1, sizeof(ins1), "a=rtpmap:%d telephone-event/8000\r\n", te_pt);
+    snprintf(ins2, sizeof(ins2), "a=fmtp:%d 0-15\r\n", te_pt);
+
+    if (strstr(in, rtpmap_needle) != NULL) {
         if (strlen(in) >= out_cap)
             return -1;
         memcpy(out, in, strlen(in) + 1);
@@ -865,22 +1175,23 @@ static int sdp_ensure_telephone_event_120(const char *in, char *out, size_t out_
     mline[m_len] = '\0';
 
     for (p = mline; *p; p++) {
-        if (p[0] == '1' && p[1] == '2' && p[2] == '0' &&
+        if (strncmp(p, pt_token, pt_len) == 0 &&
             (p == mline || p[-1] == ' ') &&
-            (p[3] == ' ' || p[3] == '\0' || p[3] == '\r')) {
-            has_120_in_m = 1;
+            (p[pt_len] == ' ' || p[pt_len] == '\0' || p[pt_len] == '\r'))
+        {
+            has_pt_in_m = 1;
             break;
         }
     }
-    if (!has_120_in_m) {
-        if (m_len + 4 >= sizeof(mline))
+    if (!has_pt_in_m) {
+        if (m_len + 1 + pt_len >= sizeof(mline))
             return -1;
-        memcpy(mline + m_len, " 120", 4);
-        m_len += 4;
+        mline[m_len++] = ' ';
+        memcpy(mline + m_len, pt_token, pt_len);
+        m_len += pt_len;
         mline[m_len] = '\0';
     }
 
-    /* Insert rtpmap/fmtp after the m-line (and any existing attrs stay). */
     prefix_len = (size_t)(m - in);
     line = m_end;
     if (line[0] == '\r' && line[1] == '\n')
@@ -889,10 +1200,7 @@ static int sdp_ensure_telephone_event_120(const char *in, char *out, size_t out_
         line += 1;
     suffix_len = strlen(line);
 
-    need = prefix_len + m_len + 2 /* CRLF */ +
-           strlen("a=rtpmap:120 telephone-event/8000\r\n") +
-           strlen("a=fmtp:120 0-15\r\n") +
-           suffix_len + 1;
+    need = prefix_len + m_len + 2 + strlen(ins1) + strlen(ins2) + suffix_len + 1;
     if (need > out_cap)
         return -1;
 
@@ -901,8 +1209,6 @@ static int sdp_ensure_telephone_event_120(const char *in, char *out, size_t out_
     memcpy(out + prefix_len + m_len, "\r\n", 2);
     {
         size_t o = prefix_len + m_len + 2;
-        const char *ins1 = "a=rtpmap:120 telephone-event/8000\r\n";
-        const char *ins2 = "a=fmtp:120 0-15\r\n";
         size_t n1 = strlen(ins1);
         size_t n2 = strlen(ins2);
         memcpy(out + o, ins1, n1);
@@ -912,6 +1218,164 @@ static int sdp_ensure_telephone_event_120(const char *in, char *out, size_t out_
         memcpy(out + o, line, suffix_len + 1);
     }
     return 0;
+}
+
+static int sdp_ensure_telephone_event_120(const char *in, char *out, size_t out_cap)
+{
+    return sdp_ensure_telephone_event_pt(in, out, out_cap, 120);
+}
+
+/**
+ * Rewrite every telephone-event PT in SDP text to want_pt (m-line + rtpmap/fmtp).
+ * Used on create answer so B's 120 matches RE create's 96 (or vice versa).
+ */
+static int sdp_remap_telephone_event_pt(const char *in, char *out, size_t out_cap,
+                                        int want_pt)
+{
+    char *tmp;
+    const char *src;
+    char *dst;
+    size_t left;
+    int cur_pt;
+    int rc = -1;
+
+    if (!in || !out || out_cap < 64 || want_pt < 96 || want_pt > 127)
+        return -1;
+
+    cur_pt = sdp_parse_telephone_event_pt(in);
+    if (cur_pt == want_pt || cur_pt == 0)
+        return sdp_ensure_telephone_event_pt(in, out, out_cap, want_pt);
+
+    tmp = (char *)malloc(CC_NG_SDP_MAX);
+    if (!tmp)
+        return -1;
+
+    src = in;
+    dst = tmp;
+    left = CC_NG_SDP_MAX;
+    while (*src && left > 1) {
+        if (strncmp(src, "rtpmap:", 7) == 0) {
+            const char *q = src + 7;
+            int pt = 0;
+            while (*q >= '0' && *q <= '9') {
+                pt = pt * 10 + (*q - '0');
+                q++;
+            }
+            if (*q == ' ' && strncasecmp(q + 1, "telephone-event", 15) == 0 &&
+                pt == cur_pt)
+            {
+                int n = snprintf(dst, left, "rtpmap:%d", want_pt);
+                if (n < 0 || (size_t)n >= left)
+                    goto out;
+                dst += n;
+                left -= (size_t)n;
+                src = q;
+                continue;
+            }
+        } else if (strncmp(src, "fmtp:", 5) == 0) {
+            const char *q = src + 5;
+            int pt = 0;
+            while (*q >= '0' && *q <= '9') {
+                pt = pt * 10 + (*q - '0');
+                q++;
+            }
+            if (pt == cur_pt && (*q == ' ' || *q == '\r' || *q == '\n')) {
+                int n = snprintf(dst, left, "fmtp:%d", want_pt);
+                if (n < 0 || (size_t)n >= left)
+                    goto out;
+                dst += n;
+                left -= (size_t)n;
+                src = q;
+                continue;
+            }
+        } else if (strncmp(src, "m=audio ", 8) == 0) {
+            const char *line_end = strstr(src, "\r\n");
+            char line[512];
+            char fmt_buf[256];
+            size_t llen;
+            char *tok;
+            char *save = NULL;
+            char rebuilt[512];
+            size_t rlen = 0;
+            int first = 1;
+            char *fmt_start;
+
+            if (!line_end)
+                line_end = strchr(src, '\n');
+            if (!line_end)
+                break;
+            llen = (size_t)(line_end - src);
+            if (llen >= sizeof(line))
+                goto out;
+            memcpy(line, src, llen);
+            line[llen] = '\0';
+
+            /* Skip "m=audio PORT PROTO " */
+            fmt_start = line + 8;
+            while (*fmt_start && *fmt_start != ' ')
+                fmt_start++;
+            if (*fmt_start == ' ')
+                fmt_start++;
+            while (*fmt_start && *fmt_start != ' ')
+                fmt_start++;
+            if (*fmt_start == ' ')
+                fmt_start++;
+
+            {
+                size_t prefix = (size_t)(fmt_start - line);
+                if (prefix >= sizeof(rebuilt))
+                    goto out;
+                memcpy(rebuilt, line, prefix);
+                rlen = prefix;
+            }
+            snprintf(fmt_buf, sizeof(fmt_buf), "%s", fmt_start);
+            tok = strtok_r(fmt_buf, " ", &save);
+            while (tok) {
+                char wbuf[8];
+                const char *use = tok;
+                if (atoi(tok) == cur_pt) {
+                    snprintf(wbuf, sizeof(wbuf), "%d", want_pt);
+                    use = wbuf;
+                }
+                if (!first) {
+                    if (rlen + 1 >= sizeof(rebuilt))
+                        goto out;
+                    rebuilt[rlen++] = ' ';
+                }
+                first = 0;
+                {
+                    size_t tl = strlen(use);
+                    if (rlen + tl >= sizeof(rebuilt))
+                        goto out;
+                    memcpy(rebuilt + rlen, use, tl);
+                    rlen += tl;
+                }
+                tok = strtok_r(NULL, " ", &save);
+            }
+            rebuilt[rlen] = '\0';
+            if (rlen + 1 > left)
+                goto out;
+            memcpy(dst, rebuilt, rlen);
+            dst += rlen;
+            left -= rlen;
+            src = line_end;
+            continue;
+        }
+
+        *dst++ = *src++;
+        left--;
+    }
+    if (left == 0)
+        goto out;
+    *dst = '\0';
+
+    if (strlen(tmp) >= out_cap)
+        goto out;
+    memcpy(out, tmp, strlen(tmp) + 1);
+    rc = 0;
+out:
+    free(tmp);
+    return rc;
 }
 
 pj_status_t cc_rtpengine_offer(cc_session_t *s, const char *sdp)
@@ -925,10 +1389,12 @@ pj_status_t cc_rtpengine_offer(cc_session_t *s, const char *sdp)
         return PJ_ENOTSUP;
 
     /*
-     * Heap SDP buffer: worker threads use a 128KB stack. Nesting
+     * Heap SDP buffer: worker threads use a 256KB stack. Nesting
      * offer → dummy answer with two 16KB stack arrays plus a large
      * pjsua_call_info in the caller overflows and corrupts frames
      * (SIGSEGV pthread_mutex_lock(mutex=0x4) in the field).
+     * ng req/resp/pkt are also heap-allocated (core 2026-09-18: create
+     * + 4×65KB stack arrays → SIGSEGV in ng_transact).
      */
     sdp_out = (char *)malloc(CC_NG_SDP_MAX);
     sdp_in = (char *)malloc(CC_NG_SDP_MAX);
@@ -961,7 +1427,9 @@ pj_status_t cc_rtpengine_offer(cc_session_t *s, const char *sdp)
     }
 
     CC_SESSION_LOCK(s);
-    if (s->rtpengine_deleted || s->torn_down) {
+    if (s->rtpengine_deleted ||
+        (s->torn_down && !s->a_pending_incomplete))
+    {
         CC_SESSION_UNLOCK(s);
         free(sdp_out);
         free(sdp_in);
@@ -1017,8 +1485,10 @@ pj_status_t cc_rtpengine_offer(cc_session_t *s, const char *sdp)
      * and often reallocates A-facing ports — that triggers one A re-INVITE
      * (see leg_a_on_rtpengine_a_ep_changed). Do NOT also send post-accept
      * UPDATEs in rtpengine mode or dialogs collide under load.
+     *
+     * Onesided path uses publish instead — skip dummy answer.
      */
-    {
+    if (!cc_cfg_rtpengine_onesided()) {
         int need_dummy = 0;
         CC_SESSION_LOCK(s);
         need_dummy = !s->rtpengine_answered && !s->rtpengine_deleted &&
@@ -1040,12 +1510,17 @@ pj_status_t cc_rtpengine_answer(cc_session_t *s, const char *sdp)
     if (!cc_rtpengine_enabled() || !s || !sdp || !sdp[0])
         return PJ_ENOTSUP;
 
+    /* B's answer SDP — stash phone RTP before RE rewrites the dialog view. */
+    cc_session_stash_phone_rtp_from_sdp(s, 0, sdp);
+
     sdp_out = (char *)malloc(CC_NG_SDP_MAX);
     if (!sdp_out)
         return PJ_ENOMEM;
 
     CC_SESSION_LOCK(s);
-    if (s->rtpengine_deleted || s->torn_down) {
+    if (s->rtpengine_deleted ||
+        (s->torn_down && !s->a_pending_incomplete))
+    {
         CC_SESSION_UNLOCK(s);
         free(sdp_out);
         return PJ_ECANCELLED;
@@ -1097,6 +1572,675 @@ pj_status_t cc_rtpengine_answer(cc_session_t *s, const char *sdp)
     return PJ_SUCCESS;
 }
 
+pj_status_t cc_rtpengine_publish_leg(cc_session_t *s, int for_a_leg,
+                                     const char *sdp)
+{
+    char call_id[128], tag[64];
+    char *sdp_out;
+    char *sdp_in = NULL;
+    cc_rtp_ep_t ep;
+    const char *restrict_tag;
+
+    if (!cc_rtpengine_enabled() || !s || !sdp || !sdp[0])
+        return PJ_ENOTSUP;
+
+    sdp_out = (char *)malloc(CC_NG_SDP_MAX);
+    sdp_in = (char *)malloc(CC_NG_SDP_MAX);
+    if (!sdp_out || !sdp_in) {
+        free(sdp_out);
+        free(sdp_in);
+        return PJ_ENOMEM;
+    }
+    if (sdp_ensure_telephone_event_120(sdp, sdp_in, CC_NG_SDP_MAX) != 0) {
+        free(sdp_out);
+        free(sdp_in);
+        return PJ_EINVAL;
+    }
+    memcpy(sdp_out, sdp_in, strlen(sdp_in) + 1);
+    restrict_tag = for_a_leg ? "RE-PUBLISH-A" : "RE-PUBLISH-B";
+    if (restrict_sdp_text_pcma_te(s, sdp_in, CC_NG_SDP_MAX, restrict_tag) != 0) {
+        memcpy(sdp_in, sdp_out, strlen(sdp_out) + 1);
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] publish: PCMA restrict failed — sending original "
+                   "codec list"));
+    }
+
+    if (!for_a_leg)
+        cc_session_stash_phone_rtp_from_sdp(s, 0, sdp);
+
+    CC_SESSION_LOCK(s);
+    if (s->rtpengine_deleted ||
+        (s->torn_down && !s->a_pending_incomplete))
+    {
+        CC_SESSION_UNLOCK(s);
+        free(sdp_out);
+        free(sdp_in);
+        return PJ_ECANCELLED;
+    }
+    cc_rtpengine_prepare_session(s);
+    snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
+    snprintf(tag, sizeof(tag), "%s",
+             for_a_leg ? s->rtpengine_from_tag : s->rtpengine_to_tag);
+    CC_SESSION_UNLOCK(s);
+
+    if (ng_command_flag2("publish", call_id, tag, NULL, sdp_in, 1,
+                         "bidirectional", sdp_out, CC_NG_SDP_MAX,
+                         NULL, 0, NULL, 0,
+                         "PCMA,telephone-event", NULL, NULL) != 0)
+    {
+        free(sdp_out);
+        free(sdp_in);
+        return PJ_EUNKNOWN;
+    }
+    {
+        int te_pt = sdp_parse_telephone_event_pt(sdp_in);
+
+        free(sdp_in);
+        sdp_in = NULL;
+
+        if (parse_sdp_endpoint(s, sdp_out, &ep) != 0) {
+            PJ_LOG(1, (THIS_FILE, "[RTPENGINE] publish: could not parse returned SDP"));
+            free(sdp_out);
+            return PJ_EINVAL;
+        }
+        free(sdp_out);
+        sdp_out = NULL;
+
+        if (strcmp(ep.ip, "127.0.0.1") == 0 || strcmp(ep.ip, "::1") == 0 ||
+            strcmp(ep.ip, "0.0.0.0") == 0)
+        {
+            const char *lip = cc_cfg_local_host();
+            PJ_LOG(2, (THIS_FILE,
+                       "[RTPENGINE] publish %s-facing %s:%d → using CC_LOCAL_HOST %s",
+                       for_a_leg ? "A" : "B", ep.ip, ep.port, lip));
+            snprintf(ep.ip, sizeof(ep.ip), "%s", lip);
+        }
+
+        CC_SESSION_LOCK(s);
+        if (!s->rtpengine_deleted) {
+            if (for_a_leg) {
+                int old_port = s->rtpengine_ep_a.valid ? s->rtpengine_ep_a.port : 0;
+                s->rtpengine_ep_a = ep;
+                s->rtpengine_pub_a = 1;
+                /* Reuse legacy guards used by play/stop/delete. */
+                s->rtpengine_offered = 1;
+                s->rtpengine_answered = 1;
+                if (te_pt >= 96 && te_pt <= 127)
+                    s->rtpengine_a_te_pt = te_pt;
+                if (old_port != 0 && old_port != ep.port)
+                    s->rtpengine_a_ep_changed = 1;
+            } else {
+                /* Keep create INVITE ports when already set (B-facing stable). */
+                if (!s->rtpengine_ep_b.valid || s->rtpengine_ep_b.port == 0)
+                    s->rtpengine_ep_b = ep;
+                s->rtpengine_pub_b = 1;
+                s->rtpengine_offered = 1;
+            }
+        }
+        CC_SESSION_UNLOCK(s);
+    }
+
+    /*
+     * Onesided publish does not apply DTMF-log-dest to the call (RE 26.2).
+     * Optional stamp after A. Discard sinks are attached later — B only for
+     * the collect/DTMF window, A only while mca_waiting — to limit DISCARD
+     * load on RTPengine. Do NOT subscribe here (late-attach).
+     */
+    if (for_a_leg)
+        stamp_dtmf_log_dest(s);
+
+    PJ_LOG(3, (THIS_FILE,
+               "[RTPENGINE] publish %s ok call-id=%s facing %s:%d "
+               "(codec.accept=PCMA,telephone-event; "
+               "DTMF sink deferred — late-attach %s)",
+               for_a_leg ? "A" : "B", call_id, ep.ip, ep.port,
+               for_a_leg ? "A@MCA-only" : "B@collect-prompt"));
+    return PJ_SUCCESS;
+}
+
+pj_status_t cc_rtpengine_create_invite_b(cc_session_t *s)
+{
+    char call_id[128], to_tag[64];
+    char *sdp_out;
+    cc_rtp_ep_t ep;
+
+    if (!cc_rtpengine_enabled() || !s)
+        return PJ_ENOTSUP;
+
+    sdp_out = (char *)malloc(CC_NG_SDP_MAX);
+    if (!sdp_out)
+        return PJ_ENOMEM;
+
+    CC_SESSION_LOCK(s);
+    if (s->rtpengine_deleted || s->torn_down) {
+        CC_SESSION_UNLOCK(s);
+        free(sdp_out);
+        return PJ_ECANCELLED;
+    }
+    if (!s->rtpengine_pub_a && !s->rtpengine_offered) {
+        CC_SESSION_UNLOCK(s);
+        free(sdp_out);
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] create invite B skipped — A not published yet"));
+        return PJ_EINVALIDOP;
+    }
+    cc_rtpengine_prepare_session(s);
+    snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
+    snprintf(to_tag, sizeof(to_tag), "%s", s->rtpengine_to_tag);
+    CC_SESSION_UNLOCK(s);
+
+    /* create with from-tag=B allocates B party + returns offer SDP for INVITE.
+     * codec.offer must include telephone-event or B's PT 120 answer is stray. */
+    {
+        char raw[1024]; /* error body only — do NOT use CC_NG_MAX_PKT on stack */
+        raw[0] = '\0';
+        if (ng_command_flag2("create", call_id, to_tag, NULL, NULL, 1,
+                             NULL, sdp_out, CC_NG_SDP_MAX,
+                             raw, sizeof(raw), NULL, 0, NULL,
+                             "PCMA,telephone-event", NULL) != 0)
+        {
+            const char *reason = NULL;
+            size_t rlen = 0;
+            if (raw[0] &&
+                be_dict_get_str(raw, strlen(raw), "reason", &reason, &rlen) != 0)
+                be_dict_get_str(raw, strlen(raw), "error-reason", &reason, &rlen);
+            PJ_LOG(1, (THIS_FILE,
+                       "[RTPENGINE] create invite B failed call-id=%s reason=%.*s",
+                       call_id, (int)(reason ? rlen : 0),
+                       reason ? reason : "(none)"));
+            free(sdp_out);
+            return PJ_EUNKNOWN;
+        }
+    }
+
+    if (parse_sdp_endpoint(s, sdp_out, &ep) != 0) {
+        PJ_LOG(1, (THIS_FILE,
+                   "[RTPENGINE] create invite B: could not parse returned SDP"));
+        free(sdp_out);
+        return PJ_EINVAL;
+    }
+    {
+        int te_pt = sdp_parse_telephone_event_pt(sdp_out);
+        if (strstr(sdp_out, "telephone-event") == NULL) {
+            PJ_LOG(2, (THIS_FILE,
+                       "[RTPENGINE] create invite B: returned SDP has no "
+                       "telephone-event — DTMF-log-dest may stay silent "
+                       "(check codec.offer reached RE)"));
+        } else if (te_pt <= 0) {
+            PJ_LOG(2, (THIS_FILE,
+                       "[RTPENGINE] create invite B: TE present but PT parse "
+                       "failed"));
+        }
+        if (strcmp(ep.ip, "127.0.0.1") == 0 || strcmp(ep.ip, "::1") == 0 ||
+            strcmp(ep.ip, "0.0.0.0") == 0)
+        {
+            const char *lip = cc_cfg_local_host();
+            snprintf(ep.ip, sizeof(ep.ip), "%s", lip);
+        }
+
+        CC_SESSION_LOCK(s);
+        if (!s->rtpengine_deleted) {
+            s->rtpengine_ep_b = ep;
+            s->rtpengine_invite_b = 1;
+            s->rtpengine_b_te_pt = te_pt > 0 ? te_pt : 0;
+        }
+        CC_SESSION_UNLOCK(s);
+
+        PJ_LOG(3, (THIS_FILE,
+                   "[RTPENGINE] create invite B ok call-id=%s B-facing %s:%d "
+                   "(codec.offer=PCMA,telephone-event te_pt=%d)",
+                   call_id, ep.ip, ep.port, te_pt));
+    }
+    free(sdp_out);
+    return PJ_SUCCESS;
+}
+
+/*
+ * Discard subscribe so onesided A or B keeps userspace TE handlers for
+ * DTMF-log-dest (publish alone → kernelized + empty subscriptions).
+ * No media-echo on subscribe. Late-attach only — never from publish.
+ */
+static void rtpengine_dtmf_sink_attach(cc_session_t *s, int for_a_leg,
+                                       const char *reason)
+{
+    char call_id[128], party_tag[64];
+    char *raw = NULL;
+    const char *tt = NULL;
+    size_t tt_len = 0;
+    char sink_tag[128];
+    char answer_sdp[512];
+    char *stored_tag;
+    size_t stored_cap;
+    int te_pt = 96;
+    const char *leg = for_a_leg ? "A" : "B";
+    const char *why = (reason && reason[0]) ? reason : "unspecified";
+
+    if (!s)
+        return;
+
+    CC_SESSION_LOCK(s);
+    if (s->rtpengine_deleted || s->torn_down ||
+        s->rtpengine_call_id[0] == '\0')
+    {
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(3, (THIS_FILE,
+                   "[RTPENGINE] DTMF sink %s ATTACH skip reason=%s — "
+                   "session gone/deleted",
+                   leg, why));
+        return;
+    }
+    if (for_a_leg) {
+        if (s->rtpengine_from_tag[0] == '\0') {
+            CC_SESSION_UNLOCK(s);
+            PJ_LOG(2, (THIS_FILE,
+                       "[RTPENGINE] DTMF sink A ATTACH skip reason=%s — "
+                       "no from-tag",
+                       why));
+            return;
+        }
+        if (s->rtpengine_a_sink_tag[0] != '\0') {
+            char have[128];
+            snprintf(have, sizeof(have), "%s", s->rtpengine_a_sink_tag);
+            CC_SESSION_UNLOCK(s);
+            PJ_LOG(3, (THIS_FILE,
+                       "[RTPENGINE] DTMF sink A ATTACH skip reason=%s — "
+                       "already attached sink-tag=%s",
+                       why, have));
+            return;
+        }
+        snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
+        snprintf(party_tag, sizeof(party_tag), "%s", s->rtpengine_from_tag);
+        if (s->rtpengine_a_te_pt >= 96 && s->rtpengine_a_te_pt <= 127)
+            te_pt = s->rtpengine_a_te_pt;
+        else if (s->rtpengine_b_te_pt >= 96 && s->rtpengine_b_te_pt <= 127)
+            te_pt = s->rtpengine_b_te_pt; /* rare: A publish before TE parse */
+        stored_tag = s->rtpengine_a_sink_tag;
+        stored_cap = sizeof(s->rtpengine_a_sink_tag);
+    } else {
+        if (s->rtpengine_to_tag[0] == '\0') {
+            CC_SESSION_UNLOCK(s);
+            PJ_LOG(2, (THIS_FILE,
+                       "[RTPENGINE] DTMF sink B ATTACH skip reason=%s — "
+                       "no to-tag",
+                       why));
+            return;
+        }
+        if (s->rtpengine_b_sink_tag[0] != '\0') {
+            char have[128];
+            snprintf(have, sizeof(have), "%s", s->rtpengine_b_sink_tag);
+            CC_SESSION_UNLOCK(s);
+            PJ_LOG(3, (THIS_FILE,
+                       "[RTPENGINE] DTMF sink B ATTACH skip reason=%s — "
+                       "already attached sink-tag=%s",
+                       why, have));
+            return;
+        }
+        snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
+        snprintf(party_tag, sizeof(party_tag), "%s", s->rtpengine_to_tag);
+        if (s->rtpengine_b_te_pt >= 96 && s->rtpengine_b_te_pt <= 127)
+            te_pt = s->rtpengine_b_te_pt;
+        stored_tag = s->rtpengine_b_sink_tag;
+        stored_cap = sizeof(s->rtpengine_b_sink_tag);
+    }
+    CC_SESSION_UNLOCK(s);
+
+    PJ_LOG(3, (THIS_FILE,
+               "[RTPENGINE] DTMF sink %s ATTACH reason=%s call-id=%s "
+               "party-tag=%s te_pt=%d (subscribe → DISCARD 127.0.0.1:9)",
+               leg, why, call_id, party_tag, te_pt));
+
+    raw = (char *)malloc(CC_NG_MAX_PKT);
+    if (!raw) {
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] DTMF sink %s ATTACH fail reason=%s "
+                   "call-id=%s — OOM; may kernelize",
+                   leg, why, call_id));
+        return;
+    }
+
+    sink_tag[0] = '\0';
+    if (ng_command_flag2("subscribe request", call_id, party_tag, NULL, NULL, 0,
+                         NULL, NULL, 0, raw, CC_NG_MAX_PKT, NULL, 0, NULL,
+                         NULL, NULL) != 0 ||
+        be_dict_get_str(raw, strlen(raw), "to-tag", &tt, &tt_len) != 0 ||
+        !tt || tt_len == 0 || tt_len >= sizeof(sink_tag))
+    {
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] DTMF sink %s ATTACH fail reason=%s "
+                   "call-id=%s — subscribe request failed; may kernelize",
+                   leg, why, call_id));
+        free(raw);
+        return;
+    }
+    memcpy(sink_tag, tt, tt_len);
+    sink_tag[tt_len] = '\0';
+    free(raw);
+    raw = NULL;
+
+    snprintf(answer_sdp, sizeof(answer_sdp),
+             "v=0\r\n"
+             "o=- 0 0 IN IP4 127.0.0.1\r\n"
+             "s=dtmf-sink\r\n"
+             "c=IN IP4 127.0.0.1\r\n"
+             "t=0 0\r\n"
+             "m=audio 9 RTP/AVP 8 %d\r\n"
+             "a=rtpmap:8 PCMA/8000\r\n"
+             "a=rtpmap:%d telephone-event/8000\r\n"
+             "a=recvonly\r\n",
+             te_pt, te_pt);
+
+    if (ng_command_flag2("subscribe answer", call_id, NULL, sink_tag,
+                         answer_sdp, 0, NULL, NULL, 0, NULL, 0, NULL, 0,
+                         NULL, NULL, NULL) != 0)
+    {
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] DTMF sink %s ATTACH fail reason=%s "
+                   "call-id=%s sink-tag=%s — subscribe answer failed; "
+                   "unsubscribing orphan",
+                   leg, why, call_id, sink_tag));
+        (void)ng_command_flag2("unsubscribe", call_id, party_tag, sink_tag,
+                               NULL, 0, NULL, NULL, 0, NULL, 0, "directional",
+                               0, NULL, NULL, NULL);
+        return;
+    }
+
+    CC_SESSION_LOCK(s);
+    if (s->rtpengine_deleted || s->torn_down) {
+        CC_SESSION_UNLOCK(s);
+        (void)ng_command_flag2("unsubscribe", call_id, party_tag, sink_tag,
+                               NULL, 0, NULL, NULL, 0, NULL, 0, "directional",
+                               0, NULL, NULL, NULL);
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] DTMF sink %s ATTACH aborted reason=%s "
+                   "call-id=%s sink-tag=%s — session gone after subscribe",
+                   leg, why, call_id, sink_tag));
+        return;
+    }
+    snprintf(stored_tag, stored_cap, "%s", sink_tag);
+    CC_SESSION_UNLOCK(s);
+    PJ_LOG(3, (THIS_FILE,
+               "[RTPENGINE] DTMF sink %s ok reason=%s call-id=%s "
+               "party-tag=%s sink-tag=%s te_pt=%d discard=127.0.0.1:9",
+               leg, why, call_id, party_tag, sink_tag, te_pt));
+}
+
+static void rtpengine_dtmf_sink_detach(cc_session_t *s, int for_a_leg,
+                                       const char *reason)
+{
+    char call_id[128], party_tag[64], sink_tag[128];
+    const char *leg = for_a_leg ? "A" : "B";
+    const char *why = (reason && reason[0]) ? reason : "unspecified";
+
+    if (!s)
+        return;
+
+    sink_tag[0] = '\0';
+    CC_SESSION_LOCK(s);
+    if (for_a_leg) {
+        if (!s->rtpengine_a_sink_tag[0]) {
+            CC_SESSION_UNLOCK(s);
+            PJ_LOG(4, (THIS_FILE,
+                       "[RTPENGINE] DTMF sink A DETACH skip reason=%s — "
+                       "not attached",
+                       why));
+            return;
+        }
+        snprintf(sink_tag, sizeof(sink_tag), "%s", s->rtpengine_a_sink_tag);
+        snprintf(party_tag, sizeof(party_tag), "%s", s->rtpengine_from_tag);
+        s->rtpengine_a_sink_tag[0] = '\0';
+    } else {
+        if (!s->rtpengine_b_sink_tag[0]) {
+            CC_SESSION_UNLOCK(s);
+            PJ_LOG(4, (THIS_FILE,
+                       "[RTPENGINE] DTMF sink B DETACH skip reason=%s — "
+                       "not attached",
+                       why));
+            return;
+        }
+        snprintf(sink_tag, sizeof(sink_tag), "%s", s->rtpengine_b_sink_tag);
+        snprintf(party_tag, sizeof(party_tag), "%s", s->rtpengine_to_tag);
+        s->rtpengine_b_sink_tag[0] = '\0';
+    }
+    snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
+    CC_SESSION_UNLOCK(s);
+
+    if (call_id[0] == '\0' || party_tag[0] == '\0' || sink_tag[0] == '\0')
+        return;
+
+    PJ_LOG(3, (THIS_FILE,
+               "[RTPENGINE] DTMF sink %s DETACH reason=%s call-id=%s "
+               "party-tag=%s sink-tag=%s (unsubscribe — stop DISCARD)",
+               leg, why, call_id, party_tag, sink_tag));
+
+    if (ng_command_flag2("unsubscribe", call_id, party_tag, sink_tag, NULL, 0,
+                         NULL, NULL, 0, NULL, 0, "directional", 0, NULL,
+                         NULL, NULL) == 0)
+    {
+        PJ_LOG(3, (THIS_FILE,
+                   "[RTPENGINE] DTMF sink %s removed reason=%s call-id=%s "
+                   "sink-tag=%s",
+                   leg, why, call_id, sink_tag));
+    } else {
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] DTMF sink %s DETACH fail reason=%s "
+                   "call-id=%s sink-tag=%s — unsubscribe failed",
+                   leg, why, call_id, sink_tag));
+    }
+}
+
+static void rtpengine_dtmf_sink_detach_all(cc_session_t *s, const char *reason)
+{
+    rtpengine_dtmf_sink_detach(s, 1, reason);
+    rtpengine_dtmf_sink_detach(s, 0, reason);
+}
+
+void cc_rtpengine_dtmf_sink_attach(cc_session_t *s, int for_a_leg,
+                                   const char *reason)
+{
+    if (!cc_rtpengine_enabled())
+        return;
+    rtpengine_dtmf_sink_attach(s, for_a_leg, reason);
+}
+
+void cc_rtpengine_dtmf_sink_detach(cc_session_t *s, int for_a_leg,
+                                   const char *reason)
+{
+    if (!cc_rtpengine_enabled())
+        return;
+    rtpengine_dtmf_sink_detach(s, for_a_leg, reason);
+}
+
+pj_status_t cc_rtpengine_create_answer_b(cc_session_t *s, const char *sdp)
+{
+    char call_id[128], tag[64];
+    char *sdp_in = NULL;
+    char ep_ip[64];
+    int ep_port = 0;
+
+    if (!cc_rtpengine_enabled() || !s || !sdp || !sdp[0])
+        return PJ_ENOTSUP;
+
+    sdp_in = (char *)malloc(CC_NG_SDP_MAX);
+    if (!sdp_in)
+        return PJ_ENOMEM;
+    {
+        int te_pt = 120;
+        CC_SESSION_LOCK(s);
+        if (s->rtpengine_b_te_pt >= 96 && s->rtpengine_b_te_pt <= 127)
+            te_pt = s->rtpengine_b_te_pt;
+        CC_SESSION_UNLOCK(s);
+        /*
+         * Remap B's answered TE PT to the create offer PT (pcap 2026-09-17:
+         * create offered 96, B INVITE/answer used 120 → stray, no DTMF JSON).
+         */
+        if (sdp_remap_telephone_event_pt(sdp, sdp_in, CC_NG_SDP_MAX, te_pt) != 0) {
+            free(sdp_in);
+            return PJ_EINVAL;
+        }
+    }
+    {
+        char *orig = (char *)malloc(CC_NG_SDP_MAX);
+        if (orig) {
+            memcpy(orig, sdp_in, strlen(sdp_in) + 1);
+            if (restrict_sdp_text_pcma_te(s, sdp_in, CC_NG_SDP_MAX,
+                                          "RE-CREATE-ANSWER-B") != 0)
+            {
+                memcpy(sdp_in, orig, strlen(orig) + 1);
+                PJ_LOG(2, (THIS_FILE,
+                           "[RTPENGINE] create answer B: PCMA restrict failed — "
+                           "sending original codec list"));
+            }
+            free(orig);
+        }
+    }
+
+    cc_session_stash_phone_rtp_from_sdp(s, 0, sdp);
+
+    CC_SESSION_LOCK(s);
+    if (s->rtpengine_deleted || s->torn_down) {
+        CC_SESSION_UNLOCK(s);
+        free(sdp_in);
+        return PJ_ECANCELLED;
+    }
+    if (!s->rtpengine_invite_b &&
+        !(s->rtpengine_ep_b.valid && s->rtpengine_ep_b.port > 0))
+    {
+        CC_SESSION_UNLOCK(s);
+        free(sdp_in);
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] create answer B skipped — create invite B "
+                   "not done yet"));
+        return PJ_EINVALIDOP;
+    }
+    cc_rtpengine_prepare_session(s);
+    snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
+    /* Same from-tag as create (B party = rtpengine_to_tag). */
+    snprintf(tag, sizeof(tag), "%s", s->rtpengine_to_tag);
+    CC_SESSION_UNLOCK(s);
+
+    /*
+     * Pair with create: pass B's answer SDP. No reply SDP required — B-facing
+     * ports stay from create (same as publish B when ep_b already set).
+     * Flags + DTMF-log-dest + codec.accept mirror the working offer/answer
+     * and publish paths so RFC2833 can drive DTMF-log-dest.
+     *
+     * media-echo=blackhole: on RE dialogue/subscribe paths this sets BLACKHOLE
+     * and gives B a self-sink so DTMF stays userspace. RE 26.2 create answer
+     * parses the key but does not call media_set_echo — so we also attach a
+     * discard subscribe below (see cc_rtpengine_b_collect_sink).
+     */
+    if (ng_command_flag2("create answer", call_id, tag, NULL, sdp_in, 1,
+                         NULL, NULL, 0, NULL, 0, NULL, 0,
+                         "PCMA,telephone-event", NULL, "blackhole") != 0)
+    {
+        free(sdp_in);
+        return PJ_EUNKNOWN;
+    }
+    free(sdp_in);
+
+    ep_ip[0] = '?';
+    ep_ip[1] = '\0';
+    CC_SESSION_LOCK(s);
+    if (!s->rtpengine_deleted) {
+        s->rtpengine_pub_b = 1;
+        s->rtpengine_offered = 1;
+        if (s->rtpengine_ep_b.valid) {
+            snprintf(ep_ip, sizeof(ep_ip), "%s", s->rtpengine_ep_b.ip);
+            ep_port = s->rtpengine_ep_b.port;
+        }
+    }
+    CC_SESSION_UNLOCK(s);
+
+    PJ_LOG(3, (THIS_FILE,
+               "[RTPENGINE] create answer B ok call-id=%s "
+               "(codec.accept=PCMA,telephone-event media-echo=blackhole; "
+               "DTMF sink deferred — late-attach B@collect-prompt) "
+               "B-facing %s:%d",
+               call_id, ep_ip, ep_port));
+    return PJ_SUCCESS;
+}
+
+pj_status_t cc_rtpengine_attach_b_answer(cc_session_t *s, const char *sdp)
+{
+    if (!cc_rtpengine_enabled() || !s || !sdp || !sdp[0])
+        return PJ_ENOTSUP;
+
+    /*
+     * Default: publish B (without create answer). Opt-in create answer with
+     * CC_RTPENGINE_B_CREATE_ANSWER=1 (discard subscribe sink path).
+     */
+    if (cc_cfg_rtpengine_b_create_answer()) {
+        int invite_ok = 0;
+        CC_SESSION_LOCK(s);
+        invite_ok = s->rtpengine_invite_b ||
+                    (s->rtpengine_ep_b.valid && s->rtpengine_ep_b.port > 0);
+        CC_SESSION_UNLOCK(s);
+        if (invite_ok)
+            return cc_rtpengine_create_answer_b(s, sdp);
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] create answer B unavailable — falling back "
+                   "to publish B"));
+    }
+    return cc_rtpengine_publish_leg(s, 0, sdp);
+}
+
+int cc_rtpengine_b_te_pt(const cc_session_t *s)
+{
+    int pt = 0;
+    if (!s)
+        return 0;
+    CC_SESSION_LOCK((cc_session_t *)s);
+    pt = s->rtpengine_b_te_pt;
+    CC_SESSION_UNLOCK((cc_session_t *)s);
+    return pt;
+}
+
+pj_status_t cc_rtpengine_connect_ab(cc_session_t *s)
+{
+    char call_id[128], from_tag[64], to_tag[64];
+
+    if (!cc_rtpengine_enabled() || !s)
+        return PJ_ENOTSUP;
+
+    CC_SESSION_LOCK(s);
+    if (s->rtpengine_deleted || s->torn_down) {
+        CC_SESSION_UNLOCK(s);
+        return PJ_ECANCELLED;
+    }
+    if (!s->rtpengine_pub_a || !s->rtpengine_pub_b) {
+        int pa = s->rtpengine_pub_a, pb = s->rtpengine_pub_b;
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(2, (THIS_FILE,
+                   "[RTPENGINE] connect skipped — pub_a=%d pub_b=%d", pa, pb));
+        return PJ_EINVALIDOP;
+    }
+    if (s->rtpengine_connected) {
+        CC_SESSION_UNLOCK(s);
+        return PJ_SUCCESS;
+    }
+    snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
+    snprintf(from_tag, sizeof(from_tag), "%s", s->rtpengine_from_tag);
+    snprintf(to_tag, sizeof(to_tag), "%s", s->rtpengine_to_tag);
+    CC_SESSION_UNLOCK(s);
+
+    /* Drop collect-phase discard subscriptions before bridging A↔B. */
+    rtpengine_dtmf_sink_detach_all(s, "connect");
+
+    if (ng_command_flag2("connect", call_id, from_tag, to_tag, NULL, 0,
+                         NULL, NULL, 0, NULL, 0, "bidirectional", 0, NULL,
+                         NULL, NULL) != 0)
+        return PJ_EUNKNOWN;
+
+    CC_SESSION_LOCK(s);
+    s->rtpengine_connected = 1;
+    CC_SESSION_UNLOCK(s);
+
+    PJ_LOG(3, (THIS_FILE,
+               "[RTPENGINE] connect ok call-id=%s %s <-> %s",
+               call_id, from_tag, to_tag));
+    return PJ_SUCCESS;
+}
+
 int cc_rtpengine_consume_a_ep_changed(cc_session_t *s)
 {
     int changed = 0;
@@ -1122,7 +2266,10 @@ pj_status_t cc_rtpengine_offer_from_sdp(cc_session_t *s, const pjmedia_sdp_sessi
         free(buf);
         return PJ_EINVAL;
     }
-    status = cc_rtpengine_offer(s, buf);
+    if (cc_cfg_rtpengine_onesided())
+        status = cc_rtpengine_publish_leg(s, 1, buf);
+    else
+        status = cc_rtpengine_offer(s, buf);
     free(buf);
     return status;
 }
@@ -1139,7 +2286,10 @@ pj_status_t cc_rtpengine_answer_from_sdp(cc_session_t *s, const pjmedia_sdp_sess
         free(buf);
         return PJ_EINVAL;
     }
-    status = cc_rtpengine_answer(s, buf);
+    if (cc_cfg_rtpengine_onesided())
+        status = cc_rtpengine_attach_b_answer(s, buf);
+    else
+        status = cc_rtpengine_answer(s, buf);
     free(buf);
     return status;
 }
@@ -1211,8 +2361,11 @@ pj_status_t cc_rtpengine_offer_from_rdata(cc_session_t *s, pjsip_rx_data *rdata)
         return PJ_ENOTFOUND;
     }
 
-    /* cc_rtpengine_offer() applies the PCMA+telephone-event restriction. */
-    status = cc_rtpengine_offer(s, buf);
+    /* cc_rtpengine_offer()/publish apply the PCMA+telephone-event restriction. */
+    if (cc_cfg_rtpengine_onesided())
+        status = cc_rtpengine_publish_leg(s, 1, buf);
+    else
+        status = cc_rtpengine_offer(s, buf);
     free(buf);
     return status;
 }
@@ -1414,7 +2567,10 @@ pj_status_t cc_rtpengine_answer_from_rdata(cc_session_t *s, pjsip_rx_data *rdata
                    rdata->pkt_info.src_name));
     }
 
-    status = cc_rtpengine_answer(s, buf);
+    if (cc_cfg_rtpengine_onesided())
+        status = cc_rtpengine_attach_b_answer(s, buf);
+    else
+        status = cc_rtpengine_answer(s, buf);
     free(buf);
     return status;
 }
@@ -1424,12 +2580,15 @@ void cc_rtpengine_query(cc_session_t *s)
     char call_id[128], from_tag[64], to_tag[64];
     char raw[4096];
     int offered;
+    int rc;
 
     if (!cc_rtpengine_enabled() || !s)
         return;
 
     CC_SESSION_LOCK(s);
     offered = s->rtpengine_offered && !s->rtpengine_deleted;
+    if (!offered && s->rtpengine_pub_a && !s->rtpengine_deleted)
+        offered = 1;
     snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
     snprintf(from_tag, sizeof(from_tag), "%s", s->rtpengine_from_tag);
     snprintf(to_tag, sizeof(to_tag), "%s", s->rtpengine_to_tag);
@@ -1438,8 +2597,13 @@ void cc_rtpengine_query(cc_session_t *s)
     if (!offered || call_id[0] == '\0')
         return;
 
-    if (ng_command("query", call_id, from_tag, to_tag, NULL, 0,
-                   NULL, 0, raw, sizeof(raw)) != 0)
+    rc = ng_command_soft_gone("query", call_id, from_tag, to_tag, NULL, 0,
+                              NULL, 0, raw, sizeof(raw));
+    if (rc == CC_NG_GONE) {
+        cc_rtpengine_note_gone(s);
+        return;
+    }
+    if (rc != 0)
         return;
 
     PJ_LOG(4, (THIS_FILE, "[RTPENGINE] query call-id=%s %s", call_id, raw));
@@ -1447,14 +2611,18 @@ void cc_rtpengine_query(cc_session_t *s)
 
 void cc_rtpengine_delete(cc_session_t *s)
 {
-    char call_id[128], from_tag[64], to_tag[64];
+    char call_id[128], from_tag[64], to_tag[64], stamp_tag[64];
+    char raw[512];
     int do_it = 0;
+    int onesided = 0;
+    int stamp = 0;
+    int rc;
 
     if (!s)
         return;
 
     CC_SESSION_LOCK(s);
-    if (s->rtpengine_offered && !s->rtpengine_deleted &&
+    if ((s->rtpengine_offered || s->rtpengine_pub_a) && !s->rtpengine_deleted &&
         s->rtpengine_call_id[0] != '\0')
     {
         snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
@@ -1474,9 +2642,49 @@ void cc_rtpengine_delete(cc_session_t *s)
     if (!cc_rtpengine_enabled())
         return;
 
-    (void)ng_command("delete", call_id, from_tag, to_tag, NULL, 0,
-                     NULL, 0, NULL, 0);
-    PJ_LOG(3, (THIS_FILE, "[RTPENGINE] delete call-id=%s", call_id));
+    onesided = cc_cfg_rtpengine_onesided();
+    stamp = cc_cfg_rtpengine_dtmf_stamp();
+
+    /*
+     * Onesided collect holds several monologues under one call-id (A publish,
+     * B create, optional dtmf-* stamp, discard subscribe sink). A delete that
+     * sends both from-tag+to-tag can be selective and leave peers — lab
+     * 2026-09-18: B2BUA logged delete call-id=cc-1 with delete-delay=0 but
+     * rtpengine-ctl still showed sessions own=1 and media UDP ports bound.
+     * Tear B collect sink first, then delete by from-tag only; follow up
+     * B/stamp tags.
+     */
+    rtpengine_dtmf_sink_detach_all(s, "delete");
+
+    raw[0] = '\0';
+    rc = ng_command_soft_gone("delete", call_id, from_tag, NULL, NULL, 0,
+                              NULL, 0, raw, sizeof(raw));
+    PJ_LOG(3, (THIS_FILE,
+               "[RTPENGINE] delete call-id=%s from-tag=%s rc=%d%s%s",
+               call_id, from_tag[0] ? from_tag : "-", rc,
+               raw[0] ? " " : "", raw[0] ? raw : ""));
+
+    if (onesided && to_tag[0] != '\0') {
+        raw[0] = '\0';
+        rc = ng_command_soft_gone("delete", call_id, to_tag, NULL, NULL, 0,
+                                  NULL, 0, raw, sizeof(raw));
+        PJ_LOG(4, (THIS_FILE,
+                   "[RTPENGINE] delete B-tag call-id=%s from-tag=%s rc=%d%s%s",
+                   call_id, to_tag, rc, raw[0] ? " " : "",
+                   raw[0] ? raw : ""));
+    }
+
+    if (onesided && stamp && from_tag[0] != '\0') {
+        snprintf(stamp_tag, sizeof(stamp_tag), "dtmf-%s", from_tag);
+        raw[0] = '\0';
+        rc = ng_command_soft_gone("delete", call_id, stamp_tag, NULL, NULL, 0,
+                                  NULL, 0, raw, sizeof(raw));
+        PJ_LOG(4, (THIS_FILE,
+                   "[RTPENGINE] delete stamp-tag call-id=%s from-tag=%s "
+                   "rc=%d%s%s",
+                   call_id, stamp_tag, rc, raw[0] ? " " : "",
+                   raw[0] ? raw : ""));
+    }
 }
 
 static void resolve_media_file(const char *wav_path, char *out, size_t outlen)
@@ -1502,8 +2710,8 @@ pj_status_t cc_rtpengine_play(cc_session_t *s, int for_a_leg,
                               const char *wav_path, int loop, int *duration_ms)
 {
     char call_id[128], tag[64], file[PATH_MAX];
-    char req[CC_NG_MAX_PKT];
-    char resp[CC_NG_MAX_PKT];
+    char *req = NULL;
+    char *resp = NULL;
     char cookie[CC_NG_COOKIE_MAX];
     be_buf_t b;
     size_t resp_len = 0;
@@ -1513,6 +2721,7 @@ pj_status_t cc_rtpengine_play(cc_session_t *s, int for_a_leg,
     const char *result;
     size_t result_len;
     long dur = 0;
+    pj_status_t st = PJ_EUNKNOWN;
 
     if (!cc_rtpengine_enabled() || !s || !wav_path || !wav_path[0])
         return PJ_ENOTSUP;
@@ -1526,9 +2735,18 @@ pj_status_t cc_rtpengine_play(cc_session_t *s, int for_a_leg,
         int deleted = s->rtpengine_deleted;
         int torn = s->torn_down;
         CC_SESSION_UNLOCK(s);
-        PJ_LOG(2, (THIS_FILE,
+        PJ_LOG(3, (THIS_FILE,
                    "[RTPENGINE] play skipped — offered=%d deleted=%d torn=%d file=%s",
                    offered, deleted, torn, wav_path));
+        return PJ_EINVALIDOP;
+    }
+    if (for_a_leg ? s->rtpengine_from_tag[0] == '\0'
+                  : s->rtpengine_to_tag[0] == '\0')
+    {
+        CC_SESSION_UNLOCK(s);
+        PJ_LOG(3, (THIS_FILE,
+                   "[RTPENGINE] play skipped — missing %s-tag file=%s",
+                   for_a_leg ? "from" : "to", wav_path));
         return PJ_EINVALIDOP;
     }
     snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
@@ -1549,12 +2767,20 @@ pj_status_t cc_rtpengine_play(cc_session_t *s, int for_a_leg,
     if (cc_rtpengine_init() != PJ_SUCCESS)
         return PJ_EUNKNOWN;
 
+    req = (char *)malloc(CC_NG_MAX_PKT);
+    resp = (char *)malloc(CC_NG_MAX_PKT);
+    if (!req || !resp) {
+        free(req);
+        free(resp);
+        return PJ_ENOMEM;
+    }
+
     seq = atomic_fetch_add_explicit(&g_cookie_seq, 1u, memory_order_relaxed);
     snprintf(cookie, sizeof(cookie), "cc%u-%u", (unsigned)getpid(), seq);
 
     b.buf = req;
     b.len = 0;
-    b.cap = sizeof(req);
+    b.cap = CC_NG_MAX_PKT;
     b.overflow = 0;
 
     be_char(&b, 'd');
@@ -1573,15 +2799,16 @@ pj_status_t cc_rtpengine_play(cc_session_t *s, int for_a_leg,
     be_char(&b, 'e');
 
     if (b.overflow ||
-        ng_transact(req, b.len, cookie, strlen(cookie), resp, sizeof(resp), &resp_len) != 0)
+        ng_transact(req, b.len, cookie, strlen(cookie), resp, CC_NG_MAX_PKT,
+                    &resp_len) != 0)
     {
         PJ_LOG(1, (THIS_FILE, "[RTPENGINE] play media failed file=%s", file));
-        return PJ_EUNKNOWN;
+        goto play_out;
     }
 
     body = memchr(resp, ' ', resp_len);
     if (!body)
-        return PJ_EUNKNOWN;
+        goto play_out;
     body++;
     body_len = (size_t)(resp + resp_len - body);
 
@@ -1596,10 +2823,18 @@ pj_status_t cc_rtpengine_play(cc_session_t *s, int for_a_leg,
             reason = result;
             rlen = result_len;
         }
+        if (ng_reason_is_unknown_call(reason, rlen)) {
+            cc_rtpengine_note_gone(s);
+            PJ_LOG(4, (THIS_FILE,
+                       "[RTPENGINE] play skipped — call already gone file=%s",
+                       file));
+            st = PJ_EINVALIDOP;
+            goto play_out;
+        }
         PJ_LOG(1, (THIS_FILE,
                    "[RTPENGINE] play media not ok file=%s reason=%.*s",
                    file, (int)rlen, reason ? reason : ""));
-        return PJ_EUNKNOWN;
+        goto play_out;
     }
 
     if (be_dict_get_int(body, body_len, "duration", &dur) == 0 && dur > 0 &&
@@ -1612,12 +2847,17 @@ pj_status_t cc_rtpengine_play(cc_session_t *s, int for_a_leg,
                "[RTPENGINE] play %s-leg file=%s duration_ms=%d loop=%d",
                for_a_leg ? "A" : "B", file,
                duration_ms ? *duration_ms : 0, loop));
-    return PJ_SUCCESS;
+    st = PJ_SUCCESS;
+play_out:
+    free(req);
+    free(resp);
+    return st;
 }
 
 void cc_rtpengine_stop_play(cc_session_t *s, int for_a_leg)
 {
     char call_id[128], tag[64];
+    int rc;
 
     if (!cc_rtpengine_enabled() || !s)
         return;
@@ -1627,13 +2867,23 @@ void cc_rtpengine_stop_play(cc_session_t *s, int for_a_leg)
         CC_SESSION_UNLOCK(s);
         return;
     }
+    if (s->rtpengine_call_id[0] == '\0' ||
+        (for_a_leg ? s->rtpengine_from_tag[0] == '\0'
+                   : s->rtpengine_to_tag[0] == '\0'))
+    {
+        CC_SESSION_UNLOCK(s);
+        return;
+    }
     snprintf(call_id, sizeof(call_id), "%s", s->rtpengine_call_id);
     snprintf(tag, sizeof(tag), "%s",
              for_a_leg ? s->rtpengine_from_tag : s->rtpengine_to_tag);
     CC_SESSION_UNLOCK(s);
 
-    (void)ng_command("stop media", call_id, tag, NULL, NULL, 0,
-                     NULL, 0, NULL, 0);
+    /* Soft-gone: TIMEOUT_DELETE / mark_end may race after the lock check. */
+    rc = ng_command_soft_gone("stop media", call_id, tag, NULL, NULL, 0,
+                              NULL, 0, NULL, 0);
+    if (rc == CC_NG_GONE)
+        cc_rtpengine_note_gone(s);
 }
 
 /*
@@ -1674,16 +2924,22 @@ static void cc_rtpengine_set_a_media_block(cc_session_t *s, int block)
     if (!do_it)
         return;
 
-    if (ng_command_flag(block ? "block media" : "unblock media",
-                        call_id, from_tag, NULL, NULL, 0,
-                        NULL, 0, NULL, 0, "directional") != 0)
     {
-        CC_SESSION_LOCK(s);
-        s->rtpengine_media_blocked = block ? 0 : 1;
-        CC_SESSION_UNLOCK(s);
-        PJ_LOG(2, (THIS_FILE, "[RTPENGINE] %s media failed call-id=%s",
-                   block ? "block" : "unblock", call_id));
-        return;
+        int rc = ng_command_flag(block ? "block media" : "unblock media",
+                                 call_id, from_tag, NULL, NULL, 0,
+                                 NULL, 0, NULL, 0, "directional", 1);
+        if (rc == CC_NG_GONE) {
+            cc_rtpengine_note_gone(s);
+            return;
+        }
+        if (rc != 0) {
+            CC_SESSION_LOCK(s);
+            s->rtpengine_media_blocked = block ? 0 : 1;
+            CC_SESSION_UNLOCK(s);
+            PJ_LOG(2, (THIS_FILE, "[RTPENGINE] %s media failed call-id=%s",
+                       block ? "block" : "unblock", call_id));
+            return;
+        }
     }
 
     PJ_LOG(3, (THIS_FILE,

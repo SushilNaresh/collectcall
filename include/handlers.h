@@ -60,6 +60,13 @@ void leg_a_play_unavailable_then_hangup(cc_session_t *session);
 void leg_a_play_mca_wait(cc_session_t *session, cc_prompt_tag_t prompt_tag);
 
 /**
+ * Renegotiate A-leg SDP direction while still on RTPengine (not hairpin).
+ * dir: 1=sendonly (wait/MOH), 2=sendrecv (MCA / talk). Arms a_prompt_dir_pending
+ * and sends re-INVITE so the phone can mute/unmute TX toward RE.
+ */
+void leg_a_renegotiate_prompt_direction(cc_session_t *session, int dir);
+
+/**
  * Play a specific prompt to A, then hang up with the given SIP code.
  */
 void leg_a_play_prompt_then_hangup(cc_session_t *session,
@@ -150,5 +157,14 @@ void leg_b_on_dtmf_timeout(pjsua_call_id call_b, cc_session_t *session);
 void cc_sdp_restrict_audio_pcma_te(pj_pool_t *pool,
                                    pjmedia_sdp_session *sdp,
                                    const char *tag);
+
+/**
+ * Force telephone-event to a specific payload type (e.g. RE create used 96
+ * while PJSUA offered 120). Keeps PCMA/8 first; drops other TE PTs.
+ */
+void cc_sdp_force_te_payload_type(pj_pool_t *pool,
+                                  pjmedia_sdp_session *sdp,
+                                  int te_pt,
+                                  const char *tag);
 
 #endif /* CC_HANDLERS_H */

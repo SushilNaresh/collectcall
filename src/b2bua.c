@@ -155,6 +155,13 @@ static void cc_rewrite_sdp_audio_endpoint(pj_pool_t *pool,
                                           pjmedia_sdp_session *sdp,
                                           const cc_rtp_ep_t *ep,
                                           const char *tag);
+/* dir: 1=sendonly, 2=sendrecv */
+static void cc_sdp_apply_audio_direction(pj_pool_t *pool,
+                                         pjmedia_sdp_session *sdp,
+                                         int dir,
+                                         const char *tag);
+/* Returns: 1 = Allow lists UPDATE, 0 = Allow present but no UPDATE, -1 = no Allow. */
+static int cc_sip_msg_allows_update(const pjsip_msg *msg);
 
 /* Patch negotiator local SDP to A-facing RTPengine ports before 200 OK. */
 static pj_status_t cc_patch_a_answer_sdp_for_rtpengine(pjsua_call_id call_id,
@@ -208,13 +215,28 @@ static pj_status_t cc_patch_a_answer_sdp_for_rtpengine(pjsua_call_id call_id,
     }
 
     cc_rewrite_sdp_audio_endpoint(pool, cloned, &tgt, "A-ANSWER");
+    {
+        int dir = 0;
+        CC_SESSION_LOCK(session);
+        dir = session->a_prompt_dir;
+        CC_SESSION_UNLOCK(session);
+        if (dir == 1 || dir == 2)
+            cc_sdp_apply_audio_direction(pool, cloned, dir, "A-ANSWER");
+    }
 
     /* Prefer replacing the negotiator answer so answer2 serializes this SDP. */
     status = pjmedia_sdp_neg_set_local_answer(pool, neg, cloned);
     if (status != PJ_SUCCESS) {
         /* Fallback: mutate the object already held by the negotiator. */
+        int dir = 0;
         cc_rewrite_sdp_audio_endpoint(pool, (pjmedia_sdp_session *)local,
                                       &tgt, "A-ANSWER-MUTATE");
+        CC_SESSION_LOCK(session);
+        dir = session->a_prompt_dir;
+        CC_SESSION_UNLOCK(session);
+        if (dir == 1 || dir == 2)
+            cc_sdp_apply_audio_direction(pool, (pjmedia_sdp_session *)local,
+                                         dir, "A-ANSWER-MUTATE");
         PJ_LOG(2, (THIS_FILE,
                    "[RTPENGINE] set_local_answer status=%d — mutated in place to %s:%d",
                    status, tgt.ip, tgt.port));
@@ -234,6 +256,112 @@ static pj_status_t cc_patch_a_answer_sdp_for_rtpengine(pjsua_call_id call_id,
 }
 
 /* Queue A 200 on the answer pool (after offer + optional SDP patch). */
+static int cc_session_allow_a_media_setup(cc_session_t *session,
+                                          pjsua_call_id call_a)
+{
+    if (!session || call_a == PJSUA_INVALID_ID || session->call_a != call_a)
+        return 0;
+    if (session->rtpengine_deleted)
+        return 0;
+    /* Incomplete dial sets torn_down to block B, but A still needs RE publish/200. */
+    if (session->torn_down && !session->a_pending_incomplete)
+        return 0;
+    return 1;
+}
+
+/*
+ * Incomplete number: same offer-then-answer as a normal collect call so A's
+ * 200 carries RTPengine ports; 4.2 plays from leg_a_on_media_state once up.
+ */
+static void cc_answer_incomplete_number(cc_session_t *session,
+                                        pjsua_call_id call_id,
+                                        pjsip_rx_data *rdata,
+                                        const char *cdr_reason)
+{
+    pjsua_call_setting cs;
+    const char *reason = cdr_reason && cdr_reason[0] ? cdr_reason
+                                                    : "INCOMPLETE_NUMBER";
+
+    CC_SESSION_LOCK(session);
+    session->torn_down = 1;
+    session->a_pending_incomplete = 1;
+    snprintf(session->final_status, sizeof(session->final_status), "FAILED");
+    snprintf(session->final_reason, sizeof(session->final_reason), "%s",
+             reason);
+    CC_SESSION_UNLOCK(session);
+
+    if (cc_rtpengine_enabled()) {
+        char *sdp = (char *)malloc(CC_RTPENGINE_SDP_MAX);
+        cc_event_t ev_off;
+
+        if (!sdp ||
+            cc_rtpengine_copy_rdata_sdp(rdata, sdp, CC_RTPENGINE_SDP_MAX) < 0)
+        {
+            PJ_LOG(1, (THIS_FILE,
+                       "[DIALED] incomplete: A SDP copy failed — reject call %d",
+                       call_id));
+            free(sdp);
+            pjsua_call_answer(call_id, PJSIP_SC_NOT_FOUND, NULL, NULL);
+            cc_session_invalidate_a(session, call_id);
+            cc_session_mark_end(session, "FAILED", reason);
+            cc_session_maybe_finalize(session);
+            return;
+        }
+
+        memset(&ev_off, 0, sizeof(ev_off));
+        ev_off.type = CC_EV_RTPENGINE_A_OFFER;
+        ev_off.session = session;
+        ev_off.session_serial = session->session_serial;
+        ev_off.call_a = call_id;
+        ev_off.data = sdp;
+        snprintf(ev_off.reason, sizeof(ev_off.reason), "incomplete-a-offer");
+
+        CC_SESSION_LOCK(session);
+        session->rtpengine_a_answer_pending = 0;
+        session->rtpengine_a_offer_pending = 1;
+        session->rtpengine_a_advertised = 0;
+        session->rtpengine_a_need_advertise = 0;
+        CC_SESSION_UNLOCK(session);
+
+        if (cc_worker_post(&ev_off) != 0) {
+            PJ_LOG(1, (THIS_FILE,
+                       "[DIALED] incomplete: offer queue full — reject call %d",
+                       call_id));
+            free(sdp);
+            CC_SESSION_LOCK(session);
+            session->rtpengine_a_offer_pending = 0;
+            CC_SESSION_UNLOCK(session);
+            pjsua_call_answer(call_id, PJSIP_SC_SERVICE_UNAVAILABLE, NULL, NULL);
+            cc_session_invalidate_a(session, call_id);
+            cc_session_mark_end(session, "FAILED", "SYSTEM_ERROR");
+            cc_session_maybe_finalize(session);
+            return;
+        }
+
+        PJ_LOG(3, (THIS_FILE,
+                   "[DIALED] incomplete offer-then-answer queued call=%d "
+                   "reason=%s (play 4.2 after media ready)",
+                   call_id, reason));
+        return;
+    }
+
+    pjsua_call_setting_default(&cs);
+    cs.aud_cnt = 1;
+    cs.vid_cnt = 0;
+    cs.txt_cnt = 0;
+    if (cc_call_answer2_serialized(call_id, &cs, PJSIP_SC_OK, NULL, NULL, NULL)
+            != PJ_SUCCESS) {
+        pjsua_call_answer(call_id, PJSIP_SC_NOT_FOUND, NULL, NULL);
+        cc_session_invalidate_a(session, call_id);
+        cc_session_mark_end(session, "FAILED", reason);
+        cc_session_maybe_finalize(session);
+        return;
+    }
+    PJ_LOG(3, (THIS_FILE,
+               "[DIALED] incomplete deferred until A media ready call=%d",
+               call_id));
+}
+
 static int cc_queue_a_answer(cc_session_t *session, pjsua_call_id call_a)
 {
     cc_event_t ev_ans;
@@ -250,7 +378,7 @@ static int cc_queue_a_answer(cc_session_t *session, pjsua_call_id call_a)
     snprintf(ev_ans.reason, sizeof(ev_ans.reason), "rtpengine-a-answer");
 
     CC_SESSION_LOCK(session);
-    if (session->torn_down || session->call_a != call_a) {
+    if (!cc_session_allow_a_media_setup(session, call_a)) {
         CC_SESSION_UNLOCK(session);
         return -1;
     }
@@ -333,6 +461,9 @@ void cc_complete_a_rtpengine_answer(cc_session_t *session,
     if (!session->torn_down && session->call_a == call_a &&
         !session->rtpengine_deleted)
         session->rtpengine_a_offer_pending = 1;
+    else if (session->a_pending_incomplete && session->call_a == call_a &&
+             !session->rtpengine_deleted)
+        session->rtpengine_a_offer_pending = 1;
     else {
         CC_SESSION_UNLOCK(session);
         return;
@@ -368,8 +499,8 @@ void cc_complete_a_rtpengine_offer(cc_session_t *session,
         since_cb = t0 - session->a_invite_cb_ms;
     if (session->a_200_sent_ms > 0)
         since_200 = t0 - session->a_200_sent_ms;
-    if (!pending || session->torn_down || session->rtpengine_deleted ||
-        session->call_a != call_a)
+    if (!pending || session->rtpengine_deleted || session->call_a != call_a ||
+        (session->torn_down && !session->a_pending_incomplete))
     {
         session->rtpengine_a_offer_pending = 0;
         CC_SESSION_UNLOCK(session);
@@ -391,7 +522,11 @@ void cc_complete_a_rtpengine_offer(cc_session_t *session,
 
     /* Do not keep pjsua_call_info on this stack frame during offer/answer
      * (large struct + heap SDP nesting previously blew the 128KB worker stack). */
-    status = cc_rtpengine_offer(session, sdp);
+    cc_session_stash_phone_rtp_from_sdp(session, 1, sdp);
+    if (cc_cfg_rtpengine_onesided())
+        status = cc_rtpengine_publish_leg(session, 1, sdp);
+    else
+        status = cc_rtpengine_offer(session, sdp);
     t1 = cc_monotonic_ms();
     PJ_LOG(3, (THIS_FILE,
                "[A-TIMING] call_a=%d callId=%s phase=OFFER_DONE "
@@ -489,7 +624,9 @@ void cc_complete_a_local_answer(cc_session_t *session, pjsua_call_id call_a)
         since_cb = t_worker - session->a_invite_cb_ms;
     if (session->a_100_sent_ms > 0)
         since_100 = t_worker - session->a_100_sent_ms;
-    if (!pending || session->torn_down || session->call_a != call_a) {
+    if (!pending || session->call_a != call_a ||
+        (session->torn_down && !session->a_pending_incomplete))
+    {
         session->rtpengine_a_answer_pending = 0;
         CC_SESSION_UNLOCK(session);
         return;
@@ -832,7 +969,7 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
             if (matched && dlen - best != 10) {
                 PJ_LOG(2, (THIS_FILE,
                            "[DIALED] prefix matched but remaining digits=%zu (need 10); "
-                           "playing incomplete-number prompt to call %d",
+                           "incomplete-number treatment for call %d",
                            dlen - best, call_id));
                 session = cc_session_create();
                 if (!session) {
@@ -850,23 +987,8 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
                     session->call_id[clen] = '\0';
                 }
                 pjsua_call_set_user_data(call_id, session);
-                CC_SESSION_LOCK(session);
-                session->torn_down = 1;
-                CC_SESSION_UNLOCK(session);
-                pjsua_call_setting_default(&cs);
-                cs.aud_cnt = 1; cs.vid_cnt = 0; cs.txt_cnt = 0;
-                if (cc_call_answer2_serialized(call_id, &cs, PJSIP_SC_OK,
-                                               NULL, NULL, NULL)
-                        != PJ_SUCCESS) {
-                    pjsua_call_answer(call_id, PJSIP_SC_NOT_FOUND, NULL, NULL);
-                    cc_session_invalidate_a(session, call_id);
-                    cc_session_maybe_finalize(session);
-                    return;
-                }
-                leg_a_play_prompt_then_hangup(session,
-                                              CC_PROMPT_INCOMPLETE_NUMBER,
-                                              PJSIP_SC_NOT_FOUND);
-                cc_session_maybe_finalize(session);
+                cc_answer_incomplete_number(session, call_id, rdata,
+                                            "INCOMPLETE_NUMBER");
                 return;
             }
         }
@@ -942,11 +1064,9 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
     if (cc_validate_b_number(sponsor_normalized) != PJ_SUCCESS) {
         PJ_LOG(2, (THIS_FILE,
                    "[B-PARTY] invalid B number raw=%s normalized=%s; "
-                   "playing incomplete-number prompt to A",
-                   collect_number.sponsor_raw, sponsor_normalized));
+                   "incomplete-number treatment for call %d",
+                   collect_number.sponsor_raw, sponsor_normalized, call_id));
 
-        /* Must create a minimal session so leg_a_play_prompt_then_hangup
-         * can play the WAV and hang up A cleanly. */
         session = cc_session_create();
         if (!session) {
             pjsua_call_answer(call_id, PJSIP_SC_NOT_FOUND, NULL, NULL);
@@ -963,43 +1083,7 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
             session->call_id[clen] = '\0';
         }
         pjsua_call_set_user_data(call_id, session);
-
-        pjsua_call_setting_default(&cs);
-        cs.aud_cnt = 1;
-        cs.vid_cnt = 0;
-        cs.txt_cnt = 0;
-        if (cc_call_answer2_serialized(call_id, &cs, PJSIP_SC_OK,
-                                       NULL, NULL, NULL)
-                != PJ_SUCCESS) {
-            pjsua_call_answer(call_id, PJSIP_SC_NOT_FOUND, NULL, NULL);
-            cc_session_mark_end(session, "FAILED", "INVALID_B_NUMBER");
-            CC_SESSION_LOCK(session);
-            session->torn_down = 1;
-            CC_SESSION_UNLOCK(session);
-            cc_session_invalidate_a(session, call_id);
-            cc_session_maybe_finalize(session);
-            return;
-        }
-
-        CC_SESSION_LOCK(session);
-        session->torn_down = 1;
-        snprintf(session->final_status, sizeof(session->final_status),
-                 "FAILED");
-        snprintf(session->final_reason, sizeof(session->final_reason),
-                 "INVALID_B_NUMBER");
-        CC_SESSION_UNLOCK(session);
-        leg_a_play_prompt_then_hangup(session,
-                                      CC_PROMPT_INCOMPLETE_NUMBER,
-                                      PJSIP_SC_NOT_FOUND);
-        {
-            int treatment_armed = 0;
-            CC_SESSION_LOCK(session);
-            treatment_armed = session->a_treatment_running;
-            CC_SESSION_UNLOCK(session);
-            if (!treatment_armed)
-                cc_session_mark_end(session, "FAILED", "INVALID_B_NUMBER");
-        }
-        cc_session_maybe_finalize(session);
+        cc_answer_incomplete_number(session, call_id, rdata, "INVALID_B_NUMBER");
         return;
     }
     session = cc_session_create();
@@ -1059,6 +1143,23 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
     /* Capture operator headers and API identity fields from A's INVITE. */
     if (rdata && rdata->msg_info.msg)
         cc_capture_fwd_headers(rdata->msg_info.msg, session);
+
+    /*
+     * Hairpin prefers UPDATE only when the peer listed it in Allow.
+     * For A (inbound), that is on the initial INVITE — on_call_state usually
+     * never re-sees that request, so parse it here. Later A responses can
+     * still overwrite via on_call_state.
+     */
+    if (rdata && rdata->msg_info.msg) {
+        int allow_upd = cc_sip_msg_allows_update(rdata->msg_info.msg);
+        if (allow_upd >= 0) {
+            session->a_update_allowed = allow_upd;
+            PJ_LOG(3, (THIS_FILE,
+                       "[A] Allow %s UPDATE on initial INVITE — hairpin will use %s",
+                       allow_upd ? "includes" : "has no",
+                       allow_upd ? "UPDATE" : "re-INVITE"));
+        }
+    }
 
     /* Extract SSP from the LAST Record-Route of A-leg INVITE.
      * Record-Route order as seen by B2BUA (outermost = closest to B2BUA):
@@ -2071,6 +2172,35 @@ void *cc_originate_b_thread(void *arg_ptr)
     }
 
     target = pj_str(b_uri);
+
+    /* Onesided: allocate B-facing ports via ng create before INVITE SDP rewrite. */
+    if (cc_rtpengine_enabled() && cc_cfg_rtpengine_onesided()) {
+        pj_status_t cr = cc_rtpengine_create_invite_b(session);
+        if (cr != PJ_SUCCESS) {
+            PJ_LOG(1, (THIS_FILE,
+                       "[RTPENGINE] create invite B failed status=%d — drop B",
+                       cr));
+            CC_SESSION_LOCK(session);
+            session->torn_down = 1;
+            session->b_origination_pending = 0;
+            snprintf(session->final_status, sizeof(session->final_status),
+                     "FAILED");
+            snprintf(session->final_reason, sizeof(session->final_reason),
+                     "SYSTEM_ERROR");
+            CC_SESSION_UNLOCK(session);
+            leg_a_play_unavailable_then_hangup(session);
+            {
+                int treatment_armed = 0;
+                CC_SESSION_LOCK(session);
+                treatment_armed = session->a_treatment_running;
+                CC_SESSION_UNLOCK(session);
+                if (!treatment_armed)
+                    cc_session_mark_end(session, "FAILED", "SYSTEM_ERROR");
+            }
+            return NULL;
+        }
+    }
+
     status = pjsua_call_make_call(acc_id,
                                    &target, &cs, session,
                                    &msg_data, &call_b);
@@ -2223,6 +2353,304 @@ static void cc_dispatch_dtmf(pjsua_call_id call_id,
     }
 }
 
+/*
+ * Returns: 1 = Allow lists UPDATE, 0 = Allow present but no UPDATE, -1 = no Allow.
+ */
+static int cc_sip_msg_allows_update(const pjsip_msg *msg)
+{
+    const pjsip_hdr *h;
+
+    if (!msg)
+        return -1;
+
+    for (h = msg->hdr.next; h != &msg->hdr; h = h->next) {
+        if (h->type == PJSIP_H_ALLOW) {
+            const pjsip_generic_array_hdr *ah =
+                (const pjsip_generic_array_hdr *)h;
+            unsigned i;
+            for (i = 0; i < ah->count; ++i) {
+                if (pj_stricmp2(&ah->values[i], "UPDATE") == 0)
+                    return 1;
+            }
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/*
+ * Leave-hairpin leg complete (UPDATE or re-INVITE).
+ * Primary signal: UAC final 2xx in cc_on_call_tsx_state.
+ * Fallback: on_call_media_state (softphones) — idempotent, no double silence/delete.
+ * Hold/resume uses separate hold_update_* flags and is not handled here.
+ */
+static void cc_hairpin_leg_complete(cc_session_t *session, pjsua_call_id call_id)
+{
+    pjsua_call_id call_a, call_b;
+    int start_a_hairpin = 0;
+    int a_use_update = 0;
+    int do_silence = 0;
+    int do_re_delete = 0;
+    int a_in_flight, b_in_flight;
+    int matched = 0;
+
+    if (!session || !cc_cfg_media_uses_update())
+        return;
+
+    CC_SESSION_LOCK(session);
+    call_a = session->call_a;
+    call_b = session->call_b;
+
+    if (session->media_bypassed || session->torn_down || !session->accepted) {
+        CC_SESSION_UNLOCK(session);
+        return;
+    }
+
+    a_in_flight = session->update_a_sent || session->reinvite_a_pending ||
+                  session->a_hairpin_started;
+    b_in_flight = session->update_b_sent || session->reinvite_b_pending;
+
+    if (call_id == call_a && a_in_flight) {
+        matched = 1;
+        if (!session->update_a_acked)
+            session->update_a_acked = 1;
+    } else if (call_id == call_b && b_in_flight) {
+        matched = 1;
+        if (!session->update_b_acked)
+            session->update_b_acked = 1;
+    }
+
+    if (!matched) {
+        CC_SESSION_UNLOCK(session);
+        return;
+    }
+
+    if (session->update_a_acked && session->update_b_acked) {
+        session->media_bypassed = 1;
+        do_silence = 1;
+        if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE &&
+            !session->rtpengine_deleted)
+            do_re_delete = 1;
+    } else if (session->update_b_acked &&
+               !session->a_hairpin_started &&
+               !session->update_a_sent &&
+               !session->reinvite_a_pending)
+    {
+        /* Serialized leave: B done — start A exactly once. a_hairpin_started
+         * survives SDP rewrite (unlike update_a_pending) so tsx 2xx +
+         * media_state cannot double-post A under load. */
+        start_a_hairpin = 1;
+        a_use_update = session->a_update_allowed;
+        session->a_hairpin_started = 1;
+        session->update_a_pending = 1;
+    }
+    CC_SESSION_UNLOCK(session);
+
+    if (start_a_hairpin && call_a != PJSUA_INVALID_ID) {
+        PJ_LOG(3, (THIS_FILE,
+                   "[BYPASS] B hairpin acked — starting A hairpin "
+                   "(serialized; prevents A→B phone RTP while B still on RE)"));
+        if (a_use_update)
+            leg_a_send_update_bypass(call_a, session);
+        else
+            leg_a_send_reinvite_bypass(session);
+    }
+
+    if (do_silence) {
+        PJ_LOG(3, (THIS_FILE,
+                   "[BYPASS] both hairpin 200 OKs received — silencing B2BUA conf slots"));
+        cc_silence_call(call_a);
+        cc_silence_call(call_b);
+        if (do_re_delete) {
+            PJ_LOG(3, (THIS_FILE,
+                       "[MEDIA-MODE] rtpengine_update: both hairpins acked — "
+                       "deleting RTPengine session (conversation hairpin)"));
+            cc_rtpengine_query(session);
+            cc_rtpengine_delete(session);
+        }
+        /*
+         * Do NOT arm BYPASS-WD here. After leave hairpin, RTP is phone↔phone;
+         * PJSUA stream stats stay at 0 pkt / peer=-. The old watchdog treated
+         * that as failure, cleared media_bypassed, then UPDATE-WD +
+         * TIMEOUT_DELETE=1 BYE'd a successful leave (sip_traffic 2026-09-20).
+         * UPDATE-WD remains armed until fire but is a no-op while
+         * media_bypassed stays set.
+         */
+    }
+}
+
+void cc_on_call_tsx_state(pjsua_call_id call_id,
+                          pjsip_transaction *tsx,
+                          pjsip_event *e)
+{
+    cc_session_t *session;
+    int leg;
+    int code;
+    int accepted, bypassed, torn;
+    int do_reinvite = 0;
+    int need_drop = 0;
+    int is_update, is_invite;
+    pjsua_call_id call_a, call_b;
+    int a_sent, b_sent, a_acked, b_acked;
+
+    (void)e;
+    if (!tsx)
+        return;
+
+    is_update = (pj_stricmp2(&tsx->method.name, "UPDATE") == 0);
+    is_invite = (pj_stricmp2(&tsx->method.name, "INVITE") == 0);
+    if (!is_update && !is_invite)
+        return;
+    if (tsx->state != PJSIP_TSX_STATE_COMPLETED &&
+        tsx->state != PJSIP_TSX_STATE_TERMINATED)
+        return;
+
+    if (!cc_cfg_media_uses_update())
+        return;
+
+    /* Hairpin is UAC-outbound only (ignore UAS / peer-initiated). */
+    if (tsx->role != PJSIP_ROLE_UAC)
+        return;
+
+    code = tsx->status_code;
+    if (code < 200)
+        return; /* provisional */
+
+    session = (cc_session_t *)pjsua_call_get_user_data(call_id);
+    if (!session || !cc_session_acquire_reason(session, "callback-tsx-state"))
+        return;
+
+    /* Primary leave-ack: final 2xx on hairpin UPDATE / re-INVITE. */
+    if (code < 300) {
+        cc_hairpin_leg_complete(session, call_id);
+        cc_session_release_reason(session, "callback-tsx-state");
+        return;
+    }
+
+    leg = cc_resolve_leg(session, call_id);
+
+    /*
+     * UPDATE 405/501 → re-INVITE fallback (softphones advertise Allow poorly).
+     * Do this before the hairpin-failure drop path.
+     */
+    if (is_update &&
+        (code == PJSIP_SC_METHOD_NOT_ALLOWED ||
+         code == PJSIP_SC_NOT_IMPLEMENTED))
+    {
+        CC_SESSION_LOCK(session);
+        accepted = session->accepted;
+        bypassed = session->media_bypassed;
+        torn = session->torn_down;
+        call_a = session->call_a;
+        call_b = session->call_b;
+        if (accepted && !bypassed && !torn &&
+            (call_id == call_a || call_id == call_b))
+        {
+            if (leg == 1) {
+                session->a_update_allowed = 0;
+                session->update_a_sent = 0;
+                session->update_a_pending = 0;
+                session->update_a_acked = 0;
+                session->a_leave_tx_armed = 0; /* allow re-INVITE fallback send */
+                do_reinvite = 1;
+            } else if (leg == 2) {
+                session->b_update_allowed = 0;
+                session->update_b_sent = 0;
+                session->update_b_pending = 0;
+                session->update_b_acked = 0;
+                do_reinvite = 1;
+            }
+        }
+        CC_SESSION_UNLOCK(session);
+
+        if (do_reinvite) {
+            PJ_LOG(2, (THIS_FILE,
+                       "[%s] UPDATE %d — falling back to re-INVITE hairpin "
+                       "(leave B2BUA/RE)",
+                       leg == 1 ? "A" : "B", code));
+            if (leg == 1)
+                leg_a_send_reinvite_bypass(session);
+            else
+                leg_b_send_reinvite_bypass(session);
+        }
+        cc_session_release_reason(session, "callback-tsx-state");
+        return;
+    }
+
+    /*
+     * Serialized leave: B hairpin can succeed (peer RTP → A hears B) while A
+     * fails (lab GRUU 478/404). Drop immediately — do not wait for UPDATE-WD
+     * (pcap: ~8s of A↔B voice after digit-1).
+     */
+    CC_SESSION_LOCK(session);
+    accepted = session->accepted;
+    bypassed = session->media_bypassed;
+    torn = session->torn_down;
+    call_a = session->call_a;
+    call_b = session->call_b;
+    a_sent = session->update_a_sent || session->reinvite_a_pending;
+    b_sent = session->update_b_sent || session->reinvite_b_pending;
+    a_acked = session->update_a_acked;
+    b_acked = session->update_b_acked;
+
+    if (accepted && !bypassed && !torn &&
+        (call_id == call_a || call_id == call_b))
+    {
+        int hairpin_fail = 0;
+
+        if (leg == 1 && a_sent && !a_acked)
+            hairpin_fail = 1;
+        else if (leg == 2 && b_sent && !b_acked)
+            hairpin_fail = 1;
+
+        if (hairpin_fail) {
+            /*
+             * Drop when the other leg already left RE (partial peer hairpin
+             * = voice leak), or when A fails after B acked (serialized path).
+             * B-only failure before A starts: no peer leave yet — leave to WD.
+             */
+            if ((leg == 1 && b_acked) ||
+                (leg == 2 && a_acked) ||
+                (leg == 1 && b_sent && a_sent))
+            {
+                need_drop = 1;
+                session->torn_down = 1;
+                snprintf(session->final_status, sizeof(session->final_status),
+                         "FAILED");
+                snprintf(session->final_reason, sizeof(session->final_reason),
+                         "MEDIA_BYPASS_FAILED");
+                session->update_a_sent = session->update_b_sent = 0;
+                session->update_a_acked = session->update_b_acked = 0;
+                session->update_a_pending = session->update_b_pending = 0;
+                session->reinvite_a_pending = session->reinvite_b_pending = 0;
+            }
+        }
+    }
+    CC_SESSION_UNLOCK(session);
+
+    if (need_drop) {
+        PJ_LOG(2, (THIS_FILE,
+                   "[BYPASS] %s hairpin failed status=%d after partial leave "
+                   "(a_sent=%d b_sent=%d a_acked=%d b_acked=%d) — dropping "
+                   "call to stop A↔B peer RTP",
+                   leg == 1 ? "A" : "B", code,
+                   a_sent, b_sent, a_acked, b_acked));
+        if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE_UPDATE)
+            cc_rtpengine_delete(session);
+        if (call_a != PJSUA_INVALID_ID &&
+            (cc_session_call_is_current(session, call_a, 1) ||
+             pjsua_call_is_active(call_a) == PJ_TRUE))
+            cc_safe_hangup(call_a, PJSIP_SC_INTERNAL_SERVER_ERROR);
+        if (call_b != PJSUA_INVALID_ID &&
+            (cc_session_call_is_current(session, call_b, 0) ||
+             pjsua_call_is_active(call_b) == PJ_TRUE))
+            cc_safe_hangup(call_b, PJSIP_SC_INTERNAL_SERVER_ERROR);
+        cc_session_mark_end(session, "FAILED", "MEDIA_BYPASS_FAILED");
+    }
+
+    cc_session_release_reason(session, "callback-tsx-state");
+}
+
 void cc_on_call_state(pjsua_call_id call_id, pjsip_event *e)
 {
     cc_session_t *session = NULL;
@@ -2279,33 +2707,40 @@ void cc_on_call_state(pjsua_call_id call_id, pjsip_event *e)
         leg_b_on_call_state(call_id, session);
     }
 
-    /* Capture Allow: UPDATE from B-leg 200 OK (REQ-18: per-dialog capability check).
-     * pjsua_call_get_info exposes last_status; the Allow header is in the
-     * response tdata which is not directly accessible here.  We use a
-     * conservative heuristic: if the B-leg reaches CONFIRMED it has
-     * successfully processed at least one UPDATE (the bypass UPDATE sent
-     * during setup), so UPDATE is confirmed supported.  Set the flag once. */
-    if (leg == 2) {
-        pjsua_call_info ci_b;
-        if (pjsua_call_get_info(call_id, &ci_b) == PJ_SUCCESS &&
-            ci_b.state == PJSIP_INV_STATE_CONFIRMED)
-        {
-            CC_SESSION_LOCK(session);
-            session->b_update_allowed = 1;
-            CC_SESSION_UNLOCK(session);
-        }
-    }
+    /*
+     * Capture Allow: UPDATE from peer messages (REQ-18). Softphones often
+     * omit UPDATE (Linphone/Zoiper/Bria → 405). Default stays 0 (re-INVITE
+     * hairpin). Do NOT set allowed=1 merely because the dialog is CONFIRMED.
+     *
+     * A initial INVITE Allow is set in cc_on_incoming_call; this path covers
+     * B 18x/200 and any later A mid-dialog messages that carry Allow.
+     */
+    if (e) {
+        pjsip_rx_data *rdata = NULL;
+        int allow_upd;
 
-    /* Mirror of the above for A-leg (needed now that hold propagation can
-     * also target A — see ev_hold_propagate_a/ev_resume_propagate_a). */
-    if (leg == 1) {
-        pjsua_call_info ci_a;
-        if (pjsua_call_get_info(call_id, &ci_a) == PJ_SUCCESS &&
-            ci_a.state == PJSIP_INV_STATE_CONFIRMED)
-        {
+        if (e->type == PJSIP_EVENT_TSX_STATE &&
+            e->body.tsx_state.type == PJSIP_EVENT_RX_MSG)
+            rdata = e->body.tsx_state.src.rdata;
+        else if (e->type == PJSIP_EVENT_RX_MSG)
+            rdata = e->body.rx_msg.rdata;
+
+        allow_upd = cc_sip_msg_allows_update(rdata ? rdata->msg_info.msg : NULL);
+        if (allow_upd >= 0) {
             CC_SESSION_LOCK(session);
-            session->a_update_allowed = 1;
+            if (leg == 1)
+                session->a_update_allowed = allow_upd;
+            else if (leg == 2)
+                session->b_update_allowed = allow_upd;
             CC_SESSION_UNLOCK(session);
+            if (allow_upd)
+                PJ_LOG(3, (THIS_FILE,
+                           "[%s] Allow includes UPDATE — hairpin may use UPDATE",
+                           leg == 1 ? "A" : "B"));
+            else
+                PJ_LOG(3, (THIS_FILE,
+                           "[%s] Allow has no UPDATE — hairpin will use re-INVITE",
+                           leg == 1 ? "A" : "B"));
         }
     }
 
@@ -2382,9 +2817,9 @@ static void spawn_update_a_retry(cc_session_t *session, pjsua_call_id call_a)
 /* ── UPDATE 200 OK timeout watchdog ─────────────────────────────────────── */
 /*
  * If either UPDATE 200 OK does not arrive within CC_UPDATE_ACK_TIMEOUT_MS,
- * fall back to local bridge so the call is not left in a broken state.
- * This covers: SBC drops UPDATE silently, network loss, non-200 that PJSUA
- * does not surface as a media-state callback.
+ * fall back per media mode (see ev_update_ack_watchdog in worker.c):
+ *   update/reinvite — local bridge
+ *   rtpengine_update — stay on RE / delete RE per CC_RTPENGINE_UPDATE_TIMEOUT_DELETE
  */
 #define CC_UPDATE_ACK_TIMEOUT_MS  8000
 #define CC_UPDATE_ACK_POLL_MS       100
@@ -2446,45 +2881,25 @@ void cc_on_call_media_state(pjsua_call_id call_id)
     }
 
     /*
-     * UPDATE bypass post-processing: once both UPDATE 200 OKs have been
-     * processed by PJSUA (triggering on_call_media_state on each leg),
-     * silence both conf slots so B2BUA stops transmitting RTP.
-     * This is the industry-standard approach: the B2BUA exits the media
-     * path by disconnecting its conf ports after the UPDATEs complete.
+     * Leave hairpin: primary ack is UAC 2xx in cc_on_call_tsx_state.
+     * media_state remains an idempotent fallback for softphones that
+     * renegotiate media without a reliable tsx path timing.
      */
     if (cc_cfg_media_uses_update()) {
         pjsua_call_id call_a, call_b;
-        int do_silence = 0;
         int do_hold = 0;
         int do_resume = 0;
         pjsua_call_id resume_call_a = PJSUA_INVALID_ID;
         pjsua_call_id resume_call_b = PJSUA_INVALID_ID;
 
+        cc_hairpin_leg_complete(session, call_id);
+
         CC_SESSION_LOCK(session);
         call_a = session->call_a;
         call_b = session->call_b;
-        if (!session->media_bypassed &&
+        if (session->media_bypassed &&
             !session->torn_down &&
             session->accepted)
-        {
-            if (call_id == call_a && session->update_a_sent)
-                session->update_a_acked = 1;
-            else if (call_id == call_b && session->update_b_sent)
-                session->update_b_acked = 1;
-
-            if (session->update_a_acked && session->update_b_acked) {
-                session->media_bypassed = 1;
-                do_silence = 1;
-            } else if (session->update_a_acked &&
-                       session->update_b_sent &&
-                       !session->update_b_acked) {
-                /* A acked but B hasn't — likely a 491 on B-leg.
-                 * Spawn a retry after a short delay. */
-                do_silence = 0;
-            }
-        } else if (session->media_bypassed &&
-                   !session->torn_down &&
-                   session->accepted)
         {
             /* Post-bypass: either leg media state changed — hold or resume.
              * Also detect B's 200 OK to a hold/resume UPDATE (REQ-14/REQ-19):
@@ -2528,6 +2943,8 @@ void cc_on_call_media_state(pjsua_call_id call_id)
                             session->update_b_retry_pending  = 0;
                             session->update_a_retry_pending  = 0;
                             session->update_ack_watchdog_started = 0;
+                            session->a_hairpin_started       = 0;
+                            session->a_leave_tx_armed        = 0;
                             session->b_reinvite_active       = 0;
                         }
                     }
@@ -2556,6 +2973,8 @@ void cc_on_call_media_state(pjsua_call_id call_id)
                             session->update_b_retry_pending  = 0;
                             session->update_a_retry_pending  = 0;
                             session->update_ack_watchdog_started = 0;
+                            session->a_hairpin_started       = 0;
+                            session->a_leave_tx_armed        = 0;
                             session->b_reinvite_active       = 0;
                         }
                     }
@@ -2563,15 +2982,6 @@ void cc_on_call_media_state(pjsua_call_id call_id)
             }
         }
         CC_SESSION_UNLOCK(session);
-
-        if (do_silence) {
-            PJ_LOG(3, (THIS_FILE,
-                       "[BYPASS] both UPDATE 200 OKs received — silencing B2BUA conf slots"));
-            cc_silence_call(call_a);
-            cc_silence_call(call_b);
-            if (!cc_rtpengine_enabled())
-                cc_spawn_bypass_rtp_watchdog(session, call_a, call_b);
-        }
 
         /* A acked but B hasn't — 491 on B-leg; retry after delay */
         {
@@ -2617,29 +3027,14 @@ void cc_on_call_media_state(pjsua_call_id call_id)
             }
         }
 
-        /* Spawn UPDATE ack timeout watchdog once both UPDATEs are sent.
-         *
-         * NOTE: this is now a SECONDARY safety net only. The primary arm
-         * point moved to worker.c's send path (cc_maybe_arm_update_ack_watchdog,
-         * called from ev_update_a_bypass/ev_update_b_bypass/
-         * ev_reinvite_a_bypass/ev_reinvite_b_bypass right after a successful
-         * send) — because this callback only fires on a SUCCESSFUL media
-         * renegotiation, so a rejected (e.g. 405) or unanswered UPDATE never
-         * reaches this code at all, leaving the watchdog unarmed in exactly
-         * the failure case it exists to catch (see rtp_test_1.pcap /
-         * collect_call log analysis: 10s of silence, no watchdog, call
-         * killed by a PJSIP-level transaction timeout instead of falling
-         * back to local bridge). Left here so the watchdog also gets armed
-         * in the reverse ordering (media_state fires before both sends are
-         * observed by the worker for some reason) — update_ack_watchdog_started
-         * makes this idempotent with the send-path arm. */
+        /* Secondary UPDATE-WD arm (primary is send-path in worker.c).
+         * Serialized hairpin: arm when B is sent (A may never start). */
         {
             int need_watchdog = 0;
             CC_SESSION_LOCK(session);
             if (!session->media_bypassed &&
                 !session->torn_down &&
                 session->accepted &&
-                session->update_a_sent &&
                 session->update_b_sent &&
                 !session->update_ack_watchdog_started)
             {
@@ -3027,16 +3422,18 @@ void cc_sdp_restrict_audio_pcma_te(pj_pool_t *pool,
         /* Ensure PCMA (PT 8) is always first among kept formats. */
         {
             unsigned k;
-            int have_8 = 0;
+            int idx8 = -1;
+            pj_str_t fmt8;
+
             for (k = 0; k < keep_n; k++) {
                 if (keep_fmt[k].slen == 1 && keep_fmt[k].ptr &&
                     keep_fmt[k].ptr[0] == '8')
                 {
-                    have_8 = 1;
+                    idx8 = (int)k;
                     break;
                 }
             }
-            if (!have_8) {
+            if (idx8 < 0) {
                 if (keep_n >= PJMEDIA_MAX_SDP_FMT)
                     keep_n = PJMEDIA_MAX_SDP_FMT - 1;
                 for (k = keep_n; k > 0; k--)
@@ -3046,6 +3443,12 @@ void cc_sdp_restrict_audio_pcma_te(pj_pool_t *pool,
                 PJ_LOG(2, (THIS_FILE,
                            "[%s] SDP codec restrict: inserting PCMA/8",
                            tag ? tag : "SDP"));
+            } else if (idx8 > 0) {
+                /* Move existing PT 8 to front (TE often preceded it). */
+                fmt8 = keep_fmt[(unsigned)idx8];
+                for (k = (unsigned)idx8; k > 0; k--)
+                    keep_fmt[k] = keep_fmt[k - 1];
+                keep_fmt[0] = fmt8;
             }
         }
 
@@ -3120,6 +3523,158 @@ void cc_sdp_restrict_audio_pcma_te(pj_pool_t *pool,
     }
 
     (void)removed_total;
+}
+
+void cc_sdp_force_te_payload_type(pj_pool_t *pool,
+                                  pjmedia_sdp_session *sdp,
+                                  int te_pt,
+                                  const char *tag)
+{
+    pj_size_t mi;
+    char te_pt_str[8];
+    char rtpmap_val[64];
+    char fmtp_val[32];
+
+    if (!pool || !sdp || te_pt < 96 || te_pt > 127)
+        return;
+
+    snprintf(te_pt_str, sizeof(te_pt_str), "%d", te_pt);
+    snprintf(rtpmap_val, sizeof(rtpmap_val), "%d telephone-event/8000", te_pt);
+    snprintf(fmtp_val, sizeof(fmtp_val), "%d 0-15", te_pt);
+
+    for (mi = 0; mi < sdp->media_count; mi++) {
+        pjmedia_sdp_media *m = sdp->media[mi];
+        pj_str_t keep_fmt[PJMEDIA_MAX_SDP_FMT];
+        unsigned keep_n = 0;
+        unsigned fi, ai, new_attr_n = 0;
+        int have_te = 0;
+        pj_str_t te_name = pj_str("telephone-event");
+
+        if (!m || pj_strcmp2(&m->desc.media, "audio") != 0)
+            continue;
+
+        /* Keep PCMA/8; drop other formats (old TE PTs replaced below). */
+        for (fi = 0; fi < m->desc.fmt_count; fi++) {
+            if (m->desc.fmt[fi].slen == 1 && m->desc.fmt[fi].ptr &&
+                m->desc.fmt[fi].ptr[0] == '8')
+            {
+                if (keep_n < PJMEDIA_MAX_SDP_FMT)
+                    keep_fmt[keep_n++] = m->desc.fmt[fi];
+            }
+        }
+        if (keep_n == 0) {
+            keep_fmt[0] = pj_strdup3(pool, "8");
+            keep_n = 1;
+        }
+        if (keep_n < PJMEDIA_MAX_SDP_FMT) {
+            keep_fmt[keep_n++] = pj_strdup3(pool, te_pt_str);
+            have_te = 1;
+        }
+        m->desc.fmt_count = keep_n;
+        for (fi = 0; fi < keep_n; fi++)
+            m->desc.fmt[fi] = keep_fmt[fi];
+
+        /* Drop rtpmap/fmtp for non-kept PTs and any old telephone-event. */
+        for (ai = 0; ai < m->attr_count; ai++) {
+            pjmedia_sdp_attr *a = m->attr[ai];
+            int is_map = 0;
+            const char *v;
+            const char *sp;
+            pj_str_t pt;
+            unsigned k;
+            int keep = 0;
+
+            if (!a)
+                continue;
+            if (pj_strcmp2(&a->name, "rtpmap") == 0 ||
+                pj_strcmp2(&a->name, "fmtp") == 0)
+                is_map = 1;
+            if (!is_map) {
+                m->attr[new_attr_n++] = a;
+                continue;
+            }
+            if (!a->value.ptr || a->value.slen <= 0)
+                continue;
+            if (pj_strcmp2(&a->name, "rtpmap") == 0 &&
+                pj_stristr(&a->value, &te_name) != NULL)
+                continue; /* drop old TE rtpmap */
+            v = a->value.ptr;
+            sp = memchr(v, ' ', (size_t)a->value.slen);
+            pt.ptr = (char *)v;
+            pt.slen = sp ? (pj_ssize_t)(sp - v) : a->value.slen;
+            for (k = 0; k < keep_n; k++) {
+                if (pt.slen == keep_fmt[k].slen &&
+                    memcmp(pt.ptr, keep_fmt[k].ptr, (size_t)pt.slen) == 0)
+                {
+                    keep = 1;
+                    break;
+                }
+            }
+            if (keep)
+                m->attr[new_attr_n++] = a;
+        }
+        m->attr_count = new_attr_n;
+
+        if (have_te && m->attr_count + 2 <= PJMEDIA_MAX_SDP_ATTR) {
+            pjmedia_sdp_attr *a1 = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
+            pjmedia_sdp_attr *a2 = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
+            a1->name = pj_str("rtpmap");
+            a1->value = pj_strdup3(pool, rtpmap_val);
+            a2->name = pj_str("fmtp");
+            a2->value = pj_strdup3(pool, fmtp_val);
+            m->attr[m->attr_count++] = a1;
+            m->attr[m->attr_count++] = a2;
+        }
+
+        PJ_LOG(3, (THIS_FILE,
+                   "[%s] SDP TE payload type forced to %d (match RE create)",
+                   tag ? tag : "SDP", te_pt));
+    }
+}
+
+/* dir: 1=sendonly, 2=sendrecv — used for hold/resume and prompt-phase uplink cut. */
+static void cc_sdp_apply_audio_direction(pj_pool_t *pool,
+                                         pjmedia_sdp_session *sdp,
+                                         int dir,
+                                         const char *tag)
+{
+    const char *dir_str;
+    pj_size_t mi;
+
+    if (!pool || !sdp || (dir != 1 && dir != 2))
+        return;
+
+    dir_str = (dir == 1) ? "sendonly" : "sendrecv";
+    for (mi = 0; mi < sdp->media_count; mi++) {
+        pjmedia_sdp_media *m = sdp->media[mi];
+        unsigned ai;
+        if (!m || pj_strcmp2(&m->desc.media, "audio") != 0)
+            continue;
+        for (ai = 0; ai < m->attr_count; ) {
+            if (m->attr[ai] &&
+                (pj_strcmp2(&m->attr[ai]->name, "sendonly") == 0 ||
+                 pj_strcmp2(&m->attr[ai]->name, "recvonly") == 0 ||
+                 pj_strcmp2(&m->attr[ai]->name, "sendrecv") == 0 ||
+                 pj_strcmp2(&m->attr[ai]->name, "inactive") == 0))
+            {
+                unsigned j;
+                for (j = ai; j + 1 < m->attr_count; j++)
+                    m->attr[j] = m->attr[j + 1];
+                m->attr_count--;
+            } else {
+                ai++;
+            }
+        }
+        if (m->attr_count < PJMEDIA_MAX_SDP_ATTR) {
+            pjmedia_sdp_attr *a = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
+            a->name  = pj_strdup3(pool, dir_str);
+            a->value = pj_str("");
+            m->attr[m->attr_count++] = a;
+        }
+    }
+    PJ_LOG(3, (THIS_FILE,
+               "[SDP] %s direction=%s",
+               tag ? tag : "audio", dir_str));
 }
 
 static void cc_rewrite_sdp_audio_endpoint(pj_pool_t *pool,
@@ -3273,7 +3828,10 @@ void cc_on_call_sdp_created(pjsua_call_id call_id,
     int do_b = 0;
     int was_update = 0;
     int was_reinvite = 0;
-    int hold_direction = 0;  /* 1=sendonly 2=sendrecv for hold/resume SDP rewrite */
+    int hold_direction = 0;  /* 1=sendonly 2=sendrecv for hold/resume/prompt */
+    int use_peer = 0;
+    int prompt_dir_a = 0;
+    int prompt_dir_b = 0;
     int leg = 0;
     cc_rtp_ep_t target;
     const char *method = NULL;
@@ -3291,6 +3849,38 @@ void cc_on_call_sdp_created(pjsua_call_id call_id,
      * PJSUA 127.0.0.1:106xx and RE played prompts to loopback.
      */
     leg = cc_resolve_leg(session, call_id);
+
+    /*
+     * Stash the phone's own RTP from rem_sdp before any RE rewrite.
+     * Needed for rtpengine_update hairpin (PJSUA never sees live phone RTP
+     * while media is on RE). Also fills rtp_a/rtp_b for plain update mode.
+     */
+    if (rem_sdp && !session->media_bypassed) {
+        cc_rtp_ep_t phone;
+        if (cc_sdp_extract_rtp(rem_sdp, &phone) == PJ_SUCCESS &&
+            phone.valid && phone.port > 0)
+        {
+            CC_SESSION_LOCK(session);
+            if (leg == 1 && !session->update_a_pending &&
+                !session->reinvite_a_pending &&
+                !session->a_prompt_dir_pending)
+            {
+                session->rtp_a = phone;
+                PJ_LOG(3, (THIS_FILE,
+                           "[SDP] stashed A phone RTP %s:%d",
+                           phone.ip, phone.port));
+            } else if (leg == 2 && !session->update_b_pending &&
+                       !session->reinvite_b_pending &&
+                       !session->b_prompt_dir_pending)
+            {
+                session->rtp_b = phone;
+                PJ_LOG(3, (THIS_FILE,
+                           "[SDP] stashed B phone RTP %s:%d",
+                           phone.ip, phone.port));
+            }
+            CC_SESSION_UNLOCK(session);
+        }
+    }
 
     if (cc_rtpengine_enabled() && rem_sdp) {
         if (leg == 1)
@@ -3311,20 +3901,73 @@ void cc_on_call_sdp_created(pjsua_call_id call_id,
         int have_a_tgt = 0;
         int have_b_tgt = 0;
 
-        if (cc_rtpengine_sdp_target(session, 1, &a_tgt))
-            have_a_tgt = 1;
-        else if (session->rtp_b.port != 0) {
-            a_tgt = session->rtp_b;
-            have_a_tgt = 1;
-        }
-        if (cc_rtpengine_sdp_target(session, 0, &b_tgt))
-            have_b_tgt = 1;
-        else if (session->rtp_a.port != 0) {
-            b_tgt = session->rtp_a;
-            have_b_tgt = 1;
+        prompt_dir_a = session->a_prompt_dir;
+        prompt_dir_b = session->b_prompt_dir;
+
+        /*
+         * Peer phone RTP only for leave hairpin / hold-resume / post-bypass.
+         * Advertise and prompt-dir re-INVITEs stay on RE (must not steal
+         * reinvite_a_pending for peer rewrite before accept).
+         */
+        use_peer = session->media_bypassed ||
+                   session->hold_sdp_a_pending || session->hold_sdp_b_pending ||
+                   session->resume_sdp_a_pending || session->resume_sdp_b_pending ||
+                   session->update_a_pending || session->update_b_pending ||
+                   (session->accepted &&
+                    (session->reinvite_a_pending || session->reinvite_b_pending) &&
+                    !session->a_prompt_dir_pending &&
+                    !session->b_prompt_dir_pending);
+
+        if (use_peer) {
+            if (session->rtp_b.valid && session->rtp_b.port != 0) {
+                a_tgt = session->rtp_b;
+                have_a_tgt = 1;
+            }
+            if (session->rtp_a.valid && session->rtp_a.port != 0) {
+                b_tgt = session->rtp_a;
+                have_b_tgt = 1;
+            }
+        } else if (cc_rtpengine_enabled()) {
+            /* Collect / non-hairpin: RE ports only — never peer phone RTP
+             * (that would leak A↔B voice before both hairpins succeed). */
+            if (cc_rtpengine_sdp_target(session, 1, &a_tgt))
+                have_a_tgt = 1;
+            if (cc_rtpengine_sdp_target(session, 0, &b_tgt))
+                have_b_tgt = 1;
+        } else {
+            /* Plain update/reinvite without RE: peer phone RTP. */
+            if (session->rtp_b.port != 0) {
+                a_tgt = session->rtp_b;
+                have_a_tgt = 1;
+            }
+            if (session->rtp_a.port != 0) {
+                b_tgt = session->rtp_a;
+                have_b_tgt = 1;
+            }
         }
 
     if (call_id == session->call_a &&
+        session->a_prompt_dir_pending &&
+        have_a_tgt)
+    {
+        /* Direction renegotiate on RE (MCA / talk restore) — not hairpin. */
+        do_a = 1;
+        target = a_tgt;
+        was_reinvite = 1;
+        session->a_prompt_dir_pending = 0;
+        hold_direction = (session->a_prompt_dir == 1) ? 1 : 2;
+    }
+    else if (call_id == session->call_b &&
+             session->b_prompt_dir_pending &&
+             have_b_tgt)
+    {
+        do_b = 1;
+        target = b_tgt;
+        was_reinvite = 1;
+        session->b_prompt_dir_pending = 0;
+        hold_direction = (session->b_prompt_dir == 1) ? 1 : 2;
+    }
+    else if (call_id == session->call_a &&
         (session->update_a_pending || session->reinvite_a_pending) &&
         have_a_tgt)
     {
@@ -3334,6 +3977,9 @@ void cc_on_call_sdp_created(pjsua_call_id call_id,
         was_reinvite = session->reinvite_a_pending;
         session->update_a_pending = 0;
         session->reinvite_a_pending = 0;
+        /* Leave hairpin: force sendrecv for talk path. */
+        if (use_peer)
+            hold_direction = 2;
     }
     else if (call_id == session->call_a &&
              rem_sdp != NULL &&
@@ -3405,6 +4051,8 @@ void cc_on_call_sdp_created(pjsua_call_id call_id,
         was_reinvite = session->reinvite_b_pending;
         session->update_b_pending = 0;
         session->reinvite_b_pending = 0;
+        if (use_peer)
+            hold_direction = 2;
     }
     else if (cc_rtpengine_enabled() && have_a_tgt &&
              call_id == session->call_a)
@@ -3418,6 +4066,14 @@ void cc_on_call_sdp_created(pjsua_call_id call_id,
     {
         do_b = 1;
         target = b_tgt;
+    }
+
+    /* Collect-phase RE SDP: apply prompt direction if not already set. */
+    if (hold_direction == 0 && !use_peer && cc_rtpengine_enabled()) {
+        if (do_a && (prompt_dir_a == 1 || prompt_dir_a == 2))
+            hold_direction = prompt_dir_a;
+        else if (do_b && (prompt_dir_b == 1 || prompt_dir_b == 2))
+            hold_direction = prompt_dir_b;
     }
 
     }
@@ -3446,44 +4102,22 @@ void cc_on_call_sdp_created(pjsua_call_id call_id,
               : (do_a ? "A-INVITE"   : "B-INVITE");
         cc_rewrite_sdp_audio_endpoint(pool, sdp, &target, tag);
 
-        /* For hold/resume propagation (either direction), also rewrite the
-         * direction attribute on all audio m= sections: sendonly (hold) or
-         * sendrecv (resume). This is the only SDP change needed — RTP
-         * addresses stay pointed at the bypass (direct) peer endpoint. */
+        /*
+         * Onesided B INVITE: RE create often assigns TE as dynamic PT 96 while
+         * PJSUA/policy uses 120. Offer must match create or B's RFC2833 is stray.
+         */
+        if (do_b && initial_rtpengine && cc_cfg_rtpengine_onesided()) {
+            int te_pt = cc_rtpengine_b_te_pt(session);
+            if (te_pt > 0)
+                cc_sdp_force_te_payload_type(pool, sdp, te_pt, tag);
+        }
+
+        /* Hold/resume / prompt-dir / leave sendrecv: set a= direction. */
         if (hold_direction != 0) {
-            const char *dir_str = (hold_direction == 1) ? "sendonly" : "sendrecv";
-            pj_size_t mi;
-            for (mi = 0; mi < sdp->media_count; mi++) {
-                pjmedia_sdp_media *m = sdp->media[mi];
-                unsigned ai;
-                if (!m || pj_strcmp2(&m->desc.media, "audio") != 0) continue;
-                /* Remove existing direction attributes */
-                for (ai = 0; ai < m->attr_count; ) {
-                    if (m->attr[ai] &&
-                        (pj_strcmp2(&m->attr[ai]->name, "sendonly") == 0 ||
-                         pj_strcmp2(&m->attr[ai]->name, "recvonly") == 0 ||
-                         pj_strcmp2(&m->attr[ai]->name, "sendrecv") == 0 ||
-                         pj_strcmp2(&m->attr[ai]->name, "inactive") == 0))
-                    {
-                        unsigned j;
-                        for (j = ai; j + 1 < m->attr_count; j++)
-                            m->attr[j] = m->attr[j+1];
-                        m->attr_count--;
-                    } else {
-                        ai++;
-                    }
-                }
-                /* Append new direction */
-                if (m->attr_count < PJMEDIA_MAX_SDP_ATTR) {
-                    pjmedia_sdp_attr *a = PJ_POOL_ZALLOC_T(pool, pjmedia_sdp_attr);
-                    a->name  = pj_strdup3(pool, dir_str);
-                    a->value = pj_str("");
-                    m->attr[m->attr_count++] = a;
-                }
-            }
+            cc_sdp_apply_audio_direction(pool, sdp, hold_direction, tag);
             PJ_LOG(3, (THIS_FILE,
-                       "[SDP-REWRITE] %s-leg hold/resume direction=%s endpoint=%s:%d",
-                       leg_tag, dir_str, target.ip, target.port));
+                       "[SDP-REWRITE] %s-leg direction applied endpoint=%s:%d",
+                       leg_tag, target.ip, target.port));
         } else if (initial_rtpengine) {
             PJ_LOG(3, (THIS_FILE,
                        "[SDP-REWRITE] %s-leg %s SDP rewritten to RTPengine "

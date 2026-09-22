@@ -784,6 +784,52 @@ pj_status_t cc_sdp_extract_rtp(const pjmedia_sdp_session *sdp,
     return PJ_SUCCESS;
 }
 
+void cc_session_stash_phone_rtp_from_sdp(cc_session_t *session, int for_a,
+                                         const char *sdp_text)
+{
+    pjmedia_sdp_session *parsed = NULL;
+    pj_pool_t *tmp = NULL;
+    char *copy;
+    size_t len;
+    cc_rtp_ep_t phone;
+
+    if (!session || !session->pool || !sdp_text || !sdp_text[0])
+        return;
+    len = strlen(sdp_text);
+    if (len == 0 || len >= 16384)
+        return;
+
+    tmp = pj_pool_create(session->pool->factory, "stash-rtp",
+                         (pj_size_t)(len + 512), 512, NULL);
+    if (!tmp)
+        return;
+    copy = (char *)pj_pool_alloc(tmp, (pj_size_t)len + 1);
+    if (!copy) {
+        pj_pool_release(tmp);
+        return;
+    }
+    memcpy(copy, sdp_text, len + 1);
+    if (pjmedia_sdp_parse(tmp, copy, (pj_ssize_t)len, &parsed) != PJ_SUCCESS ||
+        !parsed ||
+        cc_sdp_extract_rtp(parsed, &phone) != PJ_SUCCESS ||
+        !phone.valid || phone.port <= 0)
+    {
+        pj_pool_release(tmp);
+        return;
+    }
+    pj_pool_release(tmp);
+
+    CC_SESSION_LOCK(session);
+    if (for_a)
+        session->rtp_a = phone;
+    else
+        session->rtp_b = phone;
+    CC_SESSION_UNLOCK(session);
+    PJ_LOG(3, (THIS_FILE,
+               "[SDP] stashed %s phone RTP %s:%d",
+               for_a ? "A" : "B", phone.ip, phone.port));
+}
+
 cc_bypass_mode_t cc_sdp_detect_bypass(const pjmedia_sdp_session *sdp)
 {
     cc_rtp_ep_t ep;
@@ -1358,6 +1404,19 @@ pjsua_player_id cc_start_wav(pjsua_call_id call_id,
         if (!s || !wav_path)
             return PJSUA_INVALID_ID;
         for_a = (s->call_a == call_id);
+        {
+            int deleted = 0;
+            CC_SESSION_LOCK(s);
+            deleted = s->rtpengine_deleted;
+            CC_SESSION_UNLOCK(s);
+            if (deleted) {
+                PJ_LOG(3, (THIS_FILE,
+                           "[VOICE] RTPengine play skipped — session deleted "
+                           "call=%d file=%s",
+                           call_id, wav_path));
+                return PJSUA_INVALID_ID;
+            }
+        }
         if (cc_prompt_cache_get(wav_path) &&
             cc_prompt_cache_get(wav_path)->duration_ms > 0)
             dur = cc_prompt_cache_get(wav_path)->duration_ms;
@@ -1428,8 +1487,15 @@ void cc_stop_wav(pjsua_player_id player_id, pjsua_call_id call_id)
         return;
 
     if (slot.is_rtpengine) {
-        if (slot.rtpengine_session)
-            cc_rtpengine_stop_play(slot.rtpengine_session, slot.rtpengine_for_a);
+        if (slot.rtpengine_session) {
+            int deleted = 0;
+            CC_SESSION_LOCK(slot.rtpengine_session);
+            deleted = slot.rtpengine_session->rtpengine_deleted;
+            CC_SESSION_UNLOCK(slot.rtpengine_session);
+            if (!deleted)
+                cc_rtpengine_stop_play(slot.rtpengine_session,
+                                       slot.rtpengine_for_a);
+        }
         player_free_slot(player_id);
         PJ_LOG(4, (THIS_FILE, "RTPengine player %d stopped", player_id));
         return;
@@ -2076,7 +2142,7 @@ void cc_silence_call(pjsua_call_id call_id)
     pjsua_conf_port_info *pi = NULL;
     unsigned i;
     pjmedia_stream *strm;
-    int rtpengine = (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE);
+    int rtpengine = cc_rtpengine_enabled();
 
     if (call_id == PJSUA_INVALID_ID)
         return;
@@ -2185,7 +2251,7 @@ void cc_resume_call_tx(pjsua_call_id call_id)
         unsigned dir = PJMEDIA_DIR_ENCODING;
         const char *dir_label = "TX";
 
-        if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE) {
+        if (cc_rtpengine_enabled()) {
             dir = PJMEDIA_DIR_ENCODING_DECODING;
             dir_label = "TX+RX";
         }

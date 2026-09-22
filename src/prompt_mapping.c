@@ -1,5 +1,6 @@
 #include "prompt_mapping.h"
 #include "runtime_config.h"
+#include "rtpengine.h"
 
 #include <pj/log.h>
 
@@ -298,7 +299,7 @@ int cc_prompt_mapping_load(const char *path)
     if (!fp) {
         PJ_LOG(2, (THIS_FILE,
                    "[PROMPT-MAP] Mapping file missing/unreadable, using fallback WAV files"));
-        if (cc_cfg_media_mode() != CC_MEDIA_MODE_RTPENGINE)
+        if (!cc_rtpengine_enabled())
             cc_prompt_cache_load_files();
         return -1;
     }
@@ -352,7 +353,7 @@ int cc_prompt_mapping_load(const char *path)
             if (!p || p[0] == '\0')
                 continue;
             if (media_dir && media_dir[0] != '\0' &&
-                cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE)
+                cc_rtpengine_enabled())
             {
                 base = strrchr(p, '/');
                 base = base ? base + 1 : p;
@@ -368,7 +369,7 @@ int cc_prompt_mapping_load(const char *path)
             }
         }
     }
-    if (cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE)
+    if (cc_rtpengine_enabled())
         PJ_LOG(3, (THIS_FILE,
                    "[PROMPT-MAP] skip PCM cache — RTPengine plays files"));
     else

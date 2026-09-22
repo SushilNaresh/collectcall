@@ -256,6 +256,9 @@ cc_media_mode_t cc_cfg_media_mode(void)
         return CC_MEDIA_MODE_UPDATE;
     if (str_eq_ci(value, "reinvite") || str_eq_ci(value, "re-invite"))
         return CC_MEDIA_MODE_REINVITE;
+    if (str_eq_ci(value, "rtpengine_update") ||
+        str_eq_ci(value, "rtpengine-update"))
+        return CC_MEDIA_MODE_RTPENGINE_UPDATE;
     if (str_eq_ci(value, "rtpengine"))
         return CC_MEDIA_MODE_RTPENGINE;
 
@@ -275,6 +278,8 @@ const char *cc_cfg_media_mode_name(void)
         return "reinvite";
     case CC_MEDIA_MODE_RTPENGINE:
         return "rtpengine";
+    case CC_MEDIA_MODE_RTPENGINE_UPDATE:
+        return "rtpengine_update";
     case CC_MEDIA_MODE_UPDATE:
     default:
         return "update";
@@ -283,8 +288,77 @@ const char *cc_cfg_media_mode_name(void)
 
 int cc_cfg_media_uses_update(void)
 {
-    /* rtpengine does not use post-accept SIP UPDATE hairpin bypass. */
-    return cc_cfg_media_mode() == CC_MEDIA_MODE_UPDATE;
+    cc_media_mode_t m = cc_cfg_media_mode();
+    return m == CC_MEDIA_MODE_UPDATE || m == CC_MEDIA_MODE_RTPENGINE_UPDATE;
+}
+
+int cc_cfg_media_stays_on_rtpengine(void)
+{
+    return cc_cfg_media_mode() == CC_MEDIA_MODE_RTPENGINE;
+}
+
+int cc_cfg_rtpengine_update_timeout_delete(void)
+{
+    const char *value = env_nonempty("CC_RTPENGINE_UPDATE_TIMEOUT_DELETE");
+
+    if (!value)
+        return 0;
+    if (str_eq_ci(value, "1") || str_eq_ci(value, "true") ||
+        str_eq_ci(value, "yes") || str_eq_ci(value, "on"))
+        return 1;
+    return 0;
+}
+
+int cc_cfg_rtpengine_onesided(void)
+{
+    const char *value = env_nonempty("CC_RTPENGINE_ONESIDED");
+
+    /* Default ON — publish A + create/create-answer B + connect-on-allow.
+     * Set 0 for legacy offer + dummy answer. */
+    if (!value)
+        return 1;
+    if (str_eq_ci(value, "0") || str_eq_ci(value, "false") ||
+        str_eq_ci(value, "no") || str_eq_ci(value, "off"))
+        return 0;
+    if (str_eq_ci(value, "1") || str_eq_ci(value, "true") ||
+        str_eq_ci(value, "yes") || str_eq_ci(value, "on"))
+        return 1;
+    return 1;
+}
+
+int cc_cfg_rtpengine_b_create_answer(void)
+{
+    const char *value = env_nonempty("CC_RTPENGINE_B_CREATE_ANSWER");
+
+    /* Default OFF — B 200 uses ng publish B (pre-b-create-answer stage).
+     * Set 1 for ng create answer + discard subscribe sink. */
+    if (!value)
+        return 0;
+    if (str_eq_ci(value, "0") || str_eq_ci(value, "false") ||
+        str_eq_ci(value, "no") || str_eq_ci(value, "off"))
+        return 0;
+    if (str_eq_ci(value, "1") || str_eq_ci(value, "true") ||
+        str_eq_ci(value, "yes") || str_eq_ci(value, "on"))
+        return 1;
+    return 0;
+}
+
+int cc_cfg_rtpengine_dtmf_stamp(void)
+{
+    const char *value = env_nonempty("CC_RTPENGINE_DTMF_STAMP");
+
+    /* Default OFF — prefer rtpengine.conf dtmf-log-dest=… on a dedicated RE
+     * (avoids disposable stamp offer port burn). Set 1 only when conf has no
+     * global dest (RE 26.2 onesided publish/create ignore per-command dest). */
+    if (!value)
+        return 0;
+    if (str_eq_ci(value, "0") || str_eq_ci(value, "false") ||
+        str_eq_ci(value, "no") || str_eq_ci(value, "off"))
+        return 0;
+    if (str_eq_ci(value, "1") || str_eq_ci(value, "true") ||
+        str_eq_ci(value, "yes") || str_eq_ci(value, "on"))
+        return 1;
+    return 0;
 }
 
 const char *cc_cfg_rtpengine_host(void)

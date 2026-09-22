@@ -104,6 +104,8 @@ typedef struct cc_session {
     int                 b_prompt_starting;
     int                 b_collect_done;      /* 1 after one-shot B collect prompt finishes */
     int                 a_treatment_running;
+    /* 1 = incomplete dial answered; play 4.2 when A media/RE is ready (not on INVITE). */
+    int                 a_pending_incomplete;
     int                 mca_waiting;       /* 1 = waiting for A DTMF 1 to trigger MCA */
     int                 mca_decided;       /* 0=none, 1=send MCA, 2=decline */
     int                 accept_transition_pending; /* 1 while accept-transition event is queued/running */
@@ -111,8 +113,8 @@ typedef struct cc_session {
     int                 dtmf_timer_started;
 
     cc_bypass_mode_t    bypass_mode;
-    cc_rtp_ep_t         rtp_a;         /* A's RTP endpoint from SDP         */
-    cc_rtp_ep_t         rtp_b;         /* B's RTP endpoint from SDP         */
+    cc_rtp_ep_t         rtp_a;         /* A's phone RTP (from original SDP) */
+    cc_rtp_ep_t         rtp_b;         /* B's phone RTP (from original SDP) */
 
     /* RTPengine ng session (one per collect-call pair). */
     char                rtpengine_call_id[128];
@@ -120,6 +122,15 @@ typedef struct cc_session {
     char                rtpengine_to_tag[64];
     int                 rtpengine_offered;
     int                 rtpengine_answered;
+    int                 rtpengine_pub_a;      /* onesided: publish A done */
+    int                 rtpengine_invite_b;   /* onesided: create B INVITE SDP done */
+    int                 rtpengine_pub_b;      /* onesided: publish B done */
+    int                 rtpengine_connected;  /* onesided: connect A↔B done */
+    int                 rtpengine_a_te_pt;    /* TE PT from publish A SDP (0=unset) */
+    int                 rtpengine_b_te_pt;    /* TE PT from create SDP (0=unset) */
+    /* RE subscribe to-tag is often 64 hex chars; need room for NUL. */
+    char                rtpengine_a_sink_tag[128]; /* A discard while mca_waiting */
+    char                rtpengine_b_sink_tag[128]; /* B discard while collect/DTMF */
     int                 rtpengine_deleted;
     int                 rtpengine_a_advertised; /* A SDP already has RTPengine ports */
     int                 rtpengine_a_answer_pending; /* answer-pool: deferred A 200 OK */
@@ -133,6 +144,18 @@ typedef struct cc_session {
     cc_rtp_ep_t         rtpengine_ep_a; /* ports A should send to (answer) */
     cc_rtp_ep_t         rtpengine_ep_b; /* ports B should send to (offer)  */
 
+    /*
+     * Prompt-phase SDP direction toward the phone (RE collect path):
+     *   0 = unset (no rewrite), 1 = sendonly, 2 = sendrecv.
+     * A waits/MOH: sendonly (cut A→RE uplink). B collect + A MCA: sendrecv
+     * (RFC2833). Leave/hairpin / talk: force sendrecv. Pending arms a
+     * direction-only re-INVITE that must keep RE ports (not peer hairpin).
+     */
+    int                 a_prompt_dir;
+    int                 b_prompt_dir;
+    int                 a_prompt_dir_pending;
+    int                 b_prompt_dir_pending;
+
     int                 update_a_pending; /* rewrite A UPDATE SDP with B RTP */
     int                 update_b_pending; /* rewrite B UPDATE SDP with A RTP */
     int                 reinvite_a_pending; /* rewrite A re-INVITE SDP with B RTP */
@@ -144,6 +167,14 @@ typedef struct cc_session {
     int                 update_b_retry_pending; /* retry thread spawned for 491 */
     int                 update_a_retry_pending; /* retry thread spawned for A-leg 491 */
     int                 update_ack_watchdog_started; /* 200 OK timeout watchdog spawned */
+    /*
+     * Serialized leave: set once when B hairpin acks and A leave is posted.
+     * Unlike update_a_pending, NOT cleared in on_call_sdp_created — prevents
+     * tsx+media_state double-start of A under load (Request Timeout).
+     */
+    int                 a_hairpin_started;
+    /* Worker claim: only one pjsua_call_update/reinvite for A leave at a time. */
+    int                 a_leave_tx_armed;
     int                 media_bypassed;  /* conf slots silenced after bypass  */
     int                 bypass_rtp_watchdog_started; /* fallback watchdog spawned */
     int                 b_reinvite_active; /* SBC re-INVITE in progress on B-leg; block UPDATE */
@@ -162,7 +193,7 @@ typedef struct cc_session {
     int                 resume_sdp_b_pending;/* rewrite B resume UPDATE SDP: rtp_a + sendrecv */
     int                 hold_sdp_direction;  /* 1=sendonly 2=sendrecv for hold/resume SDP rewrite */
 
-	int a_update_allowed;           /* mirrors b_update_allowed */
+	int a_update_allowed;           /* 1 only if peer Allow listed UPDATE */
 	int hold_propagate_a_pending;
 	int resume_propagate_a_pending;
 	int hold_sdp_a_pending;         /* armed before pjsua_call_update(call_a) */

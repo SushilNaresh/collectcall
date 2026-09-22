@@ -28,7 +28,17 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
 void cc_on_call_state(pjsua_call_id call_id, pjsip_event *e);
 
 /**
+ * Global pjsua call-tsx-state callback.
+ * Leave hairpin: UAC UPDATE/re-INVITE final 2xx marks leg acked (primary).
+ * UPDATE 405/501 → re-INVITE fallback; other ≥300 may drop after partial leave.
+ */
+void cc_on_call_tsx_state(pjsua_call_id call_id,
+                          pjsip_transaction *tsx,
+                          pjsip_event *e);
+
+/**
  * Global pjsua call-media-state callback.
+ * Leave hairpin ack is idempotent fallback if tsx 2xx already completed.
  */
 void cc_on_call_media_state(pjsua_call_id call_id);
 

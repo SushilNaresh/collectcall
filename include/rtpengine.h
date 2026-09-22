@@ -13,15 +13,24 @@
  * ng UDP: one socket per calling thread (no global send/recv lock) so
  * concurrent offer/answer scale with worker count.
  *
- * Commands used:
- *   offer  — A-leg INVITE / re-INVITE / UPDATE offer SDP
- *   answer — B-leg 183/200 / re-INVITE / UPDATE answer SDP
- *   play media / stop media — prompts
- *   query  — per-call packet stats (call end / optional)
- *   delete — BYE / session teardown
+ * Commands used (CC_RTPENGINE_ONESIDED=0 legacy):
+ *   offer / answer — O/A (+ dummy answer so play-media works before real B)
+ *   block media / unblock media — collect-phase A mute (directional)
  *
- * Note: block media during collect breaks detect-DTMF on some RE builds;
- * helpers remain but are not used on the collect path.
+ * Commands used (CC_RTPENGINE_ONESIDED=1 default):
+ *   publish       — one-sided A; codec.accept=PCMA,telephone-event
+ *   create        — B INVITE SDP ports; codec.offer=PCMA,telephone-event
+ *   publish B     — B 200 (default; CC_RTPENGINE_B_CREATE_ANSWER=0)
+ *   create answer — opt-in when CC_RTPENGINE_B_CREATE_ANSWER=1;
+ *                   media-echo=blackhole
+ *   DTMF sinks    — discard subscribe late: B during collect/DTMF window,
+ *                   A during mca_waiting only (not for full call)
+ *   connect       — A↔B after allow only (unsubscribes any leftover sinks)
+ *
+ * Shared: play media / stop media / query / delete
+ *
+ * Opt-in create answer: CC_RTPENGINE_B_CREATE_ANSWER=1
+ * Prefer dedicated RE + rtpengine.conf dtmf-log-dest (CC_RTPENGINE_DTMF_STAMP=0).
  */
 
 /** Max SDP body size for ng offer/answer and async A-answer copies. */
@@ -47,6 +56,37 @@ pj_status_t cc_rtpengine_offer(cc_session_t *s, const char *sdp);
 
 /** answer: remote SDP from B. Fills rtpengine_ep_a. */
 pj_status_t cc_rtpengine_answer(cc_session_t *s, const char *sdp);
+
+/**
+ * Onesided: publish one leg. for_a_leg=1 → A (fills ep_a);
+ * for_a_leg=0 → B publish (default / CC_RTPENGINE_B_CREATE_ANSWER=0).
+ * DTMF discard sinks are attached later (collect / MCA windows only).
+ */
+pj_status_t cc_rtpengine_publish_leg(cc_session_t *s, int for_a_leg,
+                                     const char *sdp);
+
+/** Onesided: allocate B-facing SDP for outbound B INVITE (no bridge). */
+pj_status_t cc_rtpengine_create_invite_b(cc_session_t *s);
+
+/**
+ * Onesided: complete B after 200 — ng "create answer" with B's answer SDP.
+ * Sets rtpengine_pub_b (connect gate). Keeps ep_b from create.
+ * Sends media-echo=blackhole. Collect DTMF discard sink is attached later
+ * when the B collect prompt / DTMF window starts (not for the full call).
+ */
+pj_status_t cc_rtpengine_create_answer_b(cc_session_t *s, const char *sdp);
+
+/**
+ * Onesided B 200 attach: publish B (default) or create answer (opt-in).
+ * Both attach the discard subscribe sink for DTMF.
+ */
+pj_status_t cc_rtpengine_attach_b_answer(cc_session_t *s, const char *sdp);
+
+/** Onesided: TE payload type from create SDP (0 if unset). */
+int cc_rtpengine_b_te_pt(const cc_session_t *s);
+
+/** Onesided allow path: connect A↔B bidirectional. */
+pj_status_t cc_rtpengine_connect_ab(cc_session_t *s);
 
 pj_status_t cc_rtpengine_offer_from_sdp(cc_session_t *s,
                                         const pjmedia_sdp_session *sdp);
@@ -94,5 +134,19 @@ void cc_rtpengine_block_media(cc_session_t *s);
 
 /** Resume A's media forwarding. Idempotent. */
 void cc_rtpengine_unblock_media(cc_session_t *s);
+
+/**
+ * Collect/MCA DTMF: attach discard subscribe so the leg stays userspace
+ * for DTMF-log-dest (RE 26.2 onesided). for_a_leg=1 → A (MCA window only);
+ * 0 → B (collect prompt / DTMF window only). Idempotent.
+ * reason is logged (e.g. collect-prompt-start, mca-wait-start).
+ */
+void cc_rtpengine_dtmf_sink_attach(cc_session_t *s, int for_a_leg,
+                                   const char *reason);
+
+/** Drop discard subscribe early when the DTMF window ends. Idempotent.
+ * reason is logged (e.g. reject, mca-digit, connect, delete). */
+void cc_rtpengine_dtmf_sink_detach(cc_session_t *s, int for_a_leg,
+                                   const char *reason);
 
 #endif /* CC_RTPENGINE_H */
