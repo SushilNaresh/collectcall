@@ -357,7 +357,15 @@ void cc_send_end_call_udp(cc_session_t *session)
     }
 #endif
 
-    if (connected_ts > 0 && end_ts >= connected_ts)
+    /*
+     * End Call API: callDuration / connectedDate only when status=COMPLETED.
+     * FAILED / CANCELLED (ELIGIBILITY_TIMEOUT, SPONSOR_UNREACHABLE,
+     * REJECTED_BY_SPONSOR, etc.) must send 0 and "". Internal [CALL-END] /
+     * [CALL-SUMMARY] still keep session connected/end for ops.
+     * TalkXtra END already applies the same gate.
+     */
+    if (strcmp(api_status, "COMPLETED") == 0 &&
+        connected_ts > 0 && end_ts >= connected_ts)
         duration = (long)(end_ts - connected_ts);
     else
         duration = 0;
@@ -375,14 +383,17 @@ void cc_send_end_call_udp(cc_session_t *session)
     }
 
     connected_date[0] = '\0';
-    if (connected_ts > 0)
+    if (strcmp(api_status, "COMPLETED") == 0 && connected_ts > 0)
         cc_format_nigeria_time(connected_ts, connected_date, sizeof(connected_date));
 
     PJ_LOG(3, (THIS_FILE,
-               "[API-TIME] startDate=%s connectedDate=%s endDate=%s",
+               "[API-TIME] startDate=%s connectedDate=%s endDate=%s "
+               "callDuration=%ld api_status=%s",
                start_date,
                connected_date[0] ? connected_date : "<not-connected>",
-               end_date));
+               end_date,
+               duration,
+               api_status));
 
     if (json_escape(call_id, call_id_json, sizeof(call_id_json)) != 0 ||
         json_escape(api_status, status_json, sizeof(status_json)) != 0 ||

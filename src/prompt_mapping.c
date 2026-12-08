@@ -25,7 +25,7 @@ static cc_prompt_entry_t g_prompts[CC_PROMPT_COUNT] = {
     { CC_PROMPT_WAITING, "WAITING", "wav/waiting.wav", "" },
     { CC_PROMPT_COLLECT_PROMPT, "COLLECT_PROMPT", "wav/collect_prompt.wav", "" },
     { CC_PROMPT_REJECTED, "REJECTED", "wav/rejected.wav", "" },
-    { CC_PROMPT_UNAVAILABLE, "UNAVAILABLE", "wav/unavailable.wav", "" },
+    { CC_PROMPT_UNAVAILABLE, "UNAVAILABLE", "wav/12.wav", "" },
     { CC_PROMPT_LOW_BALANCE, "LOW_BALANCE", "wav/waiting.wav", "" },
     { CC_PROMPT_BUSY, "BUSY", "wav/rejected.wav", "" },
     { CC_PROMPT_NOT_AVAILABLE_TO_PAY, "NOT_AVAILABLE_TO_PAY", "wav/unavailable.wav", "" },
@@ -33,9 +33,16 @@ static cc_prompt_entry_t g_prompts[CC_PROMPT_COUNT] = {
     { CC_PROMPT_MCA_NOT_SENT, "MCA_NOT_SENT", "wav/rejected.wav", "" },
     { CC_PROMPT_FUNDLESS, "FUNDLESS", "wav/0.1.wav", "" },
     { CC_PROMPT_DIAL_TONE, "DIAL_TONE", "wav/dial_tone.wav", "" },
-    { CC_PROMPT_MOH, "MOH_PROMPT", "wav/4.wav", "" },
+    { CC_PROMPT_MOH, "MOH_PROMPT", "wav/moh.wav", "" },
     { CC_PROMPT_B_CONNECTED, "B_CONNECTED_PROMPT", "wav/4.1.wav", "" },
-    { CC_PROMPT_INCOMPLETE_NUMBER, "INCOMPLETE_NUMBER", "wav/4.2.wav", "" }
+    { CC_PROMPT_INCOMPLETE_NUMBER, "INCOMPLETE_NUMBER", "wav/4.2.wav", "" },
+    { CC_PROMPT_TX_MENU, "TX_MENU", "wav/4.wav", "" },
+    { CC_PROMPT_TX_REMINDER, "TX_REMINDER", "wav/5.wav", "" },
+    { CC_PROMPT_TX_INVALID, "TX_INVALID", "wav/9.wav", "" },
+    { CC_PROMPT_TX_UNABLE, "TX_UNABLE", "wav/10.wav", "" },
+    { CC_PROMPT_TX_HOLD, "TX_HOLD", "wav/6.wav", "" },
+    { CC_PROMPT_TX_NOT_CHARGED, "TX_NOT_CHARGED", "wav/11.wav", "" },
+    { CC_PROMPT_TX_B_NOT_CHARGED, "TX_B_NOT_CHARGED", "wav/11B.wav", "" }
 };
 
 static void set_fallback_paths(void)

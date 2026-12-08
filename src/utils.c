@@ -11,6 +11,8 @@
 #include "rtpengine.h"
 #include "worker.h"
 #include "prompt_mapping.h"
+#include "talkxtra.h"
+#include "x_orig_sbc.h"
 
 #include <pjsua-lib/pjsua.h>
 #include <pjsua-lib/pjsua_internal.h>  /* struct pjsua_data/pjsua_call/
@@ -914,8 +916,31 @@ void cc_capture_fwd_headers(pjsip_msg *msg, cc_session_t *session)
                                                           &hdr_name,
                                                           NULL);
             if (pani) {
+                char printed[640];
+                int n = pjsip_hdr_print_on(pani, printed, (int)sizeof(printed) - 1);
+                const char *val;
+
+                printed[n > 0 ? n : 0] = '\0';
+                val = strchr(printed, ':');
+                if (val) {
+                    size_t vlen;
+
+                    val++;
+                    while (*val == ' ' || *val == '\t')
+                        val++;
+                    vlen = strlen(val);
+                    while (vlen > 0 &&
+                           (val[vlen - 1] == '\r' || val[vlen - 1] == '\n' ||
+                            val[vlen - 1] == ' '))
+                        vlen--;
+                    if (vlen >= sizeof(session->a_pani))
+                        vlen = sizeof(session->a_pani) - 1;
+                    memcpy(session->a_pani, val, vlen);
+                    session->a_pani[vlen] = '\0';
+                }
                 PJ_LOG(3, (THIS_FILE,
-                           "[B-LEG-HDR] copied A-leg PANI skipped due to static replacement"));
+                           "[B-LEG-HDR] copied A-leg PANI skipped due to static replacement%s",
+                           session->a_pani[0] ? " (kept for TalkXtra gstn-location=N)" : ""));
             }
             continue;
         }
@@ -960,6 +985,12 @@ void cc_capture_fwd_headers(pjsip_msg *msg, cc_session_t *session)
             (void)cc_extract_pcv_icid(session->fwd_hdrs[idx].value,
                                       session->icid,
                                       sizeof(session->icid));
+        }
+
+        if (strcmp(session->fwd_hdrs[idx].name, "X-Orig-SBC") == 0) {
+            cc_x_orig_sbc_remember(session->call_id[0] ? session->call_id : NULL,
+                                   session->fwd_hdrs[idx].value,
+                                   session);
         }
 
         PJ_LOG(5, (THIS_FILE, "Captured header: %s: %s",
@@ -1443,9 +1474,20 @@ pjsua_player_id cc_start_wav(pjsua_call_id call_id,
         g_players[idx].rtpengine_session = s;
         g_players[idx].duration_ms = dur > 0 ? dur : 4000;
         pthread_mutex_unlock(&g_player_lock);
-        PJ_LOG(3, (THIS_FILE,
-                   "[VOICE] RTPengine play call=%d file=%s duration=%dms loop=%d",
-                   call_id, wav_path, dur > 0 ? dur : 4000, (int)loop));
+        {
+            cc_session_t *sess =
+                (cc_session_t *)pjsua_call_get_user_data(call_id);
+            if (sess)
+                CC_SLOG(3, sess,
+                        "[VOICE] RTPengine play file=%s duration=%dms loop=%d",
+                        wav_path, dur > 0 ? dur : 4000, (int)loop);
+            else
+                PJ_LOG(3, (THIS_FILE,
+                           "[VOICE] RTPengine play call=%d file=%s "
+                           "duration=%dms loop=%d",
+                           call_id, wav_path, dur > 0 ? dur : 4000,
+                           (int)loop));
+        }
         return (pjsua_player_id)idx;
     }
 
@@ -2322,6 +2364,179 @@ static void cc_copy_cstr(char *dst, size_t dst_len, const char *src)
     snprintf(dst, dst_len, "%s", src);
 }
 
+static long cc_dur_sec(time_t end_ts, time_t start_ts)
+{
+    if (start_ts <= 0 || end_ts <= 0 || end_ts < start_ts)
+        return 0;
+    return (long)(end_ts - start_ts);
+}
+
+static void cc_fmt_ts_or_empty(time_t ts, char *buf, size_t len)
+{
+    if (!buf || len == 0)
+        return;
+    buf[0] = '\0';
+    if (ts <= 0)
+        return;
+    (void)cc_format_nigeria_time(ts, buf, len);
+}
+
+/* One-line ops summary after mark_end — all scenarios. Keyword: [CALL-SUMMARY] */
+static void cc_session_log_call_summary(cc_session_t *session,
+                                        const char *final_status,
+                                        const char *final_reason,
+                                        time_t start_ts,
+                                        time_t connected_ts,
+                                        time_t end_ts,
+                                        long billable_duration)
+{
+    char start_s[40], a_conf_s[40], b_orig_s[40], b_ans_s[40];
+    char b_prompt_s[40], conn_s[40], end_s[40], a_disc_s[40], b_disc_s[40];
+    char digit_s[4];
+    char call_id[128], icid[128], re_call_id[128];
+    char caller[64], caller_raw[128], sponsor[64], sponsor_raw[128];
+    char dialed_raw[128], matched_prefix[32], service_key[64], b_dial[128];
+    unsigned serial;
+    long total_duration, duration_a, duration_b, ring_duration_b;
+    long collect_duration, talk_duration, setup_a_ms = 0;
+    time_t a_conf_ts, b_orig_ts, b_ans_ts, b_prompt_ts;
+    time_t a_disc_ts, b_disc_ts, a_end, b_end;
+    int fundless, whitelisted, tx_flow, accepted, mca_decided;
+    int decision_completed, b_leg_started, pub_a, pub_b, re_connected;
+    int hairpin, media_bypassed, torn_down, call_a_id, call_b_id;
+
+    if (!session)
+        return;
+
+    CC_SESSION_LOCK(session);
+    serial = session->session_serial;
+    cc_copy_cstr(call_id, sizeof(call_id), session->call_id);
+    cc_copy_cstr(icid, sizeof(icid), session->icid);
+    cc_copy_cstr(re_call_id, sizeof(re_call_id), session->rtpengine_call_id);
+    cc_copy_cstr(caller, sizeof(caller),
+                 session->caller_msisdn[0] ? session->caller_msisdn
+                                          : session->caller_msisdn_normalized);
+    cc_copy_cstr(caller_raw, sizeof(caller_raw), session->caller_msisdn_raw);
+    cc_copy_cstr(sponsor, sizeof(sponsor),
+                 session->sponsor_msisdn_normalized[0]
+                     ? session->sponsor_msisdn_normalized
+                     : session->b_number);
+    cc_copy_cstr(sponsor_raw, sizeof(sponsor_raw), session->sponsor_msisdn_raw);
+    cc_copy_cstr(dialed_raw, sizeof(dialed_raw), session->dialed_number_raw);
+    cc_copy_cstr(matched_prefix, sizeof(matched_prefix), session->matched_prefix);
+    cc_copy_cstr(service_key, sizeof(service_key), session->service_key);
+    cc_copy_cstr(b_dial, sizeof(b_dial), session->b_dial_number);
+    fundless = session->fundless;
+    whitelisted = session->whitelisted;
+    tx_flow = session->tx_flow;
+    accepted = session->accepted;
+    mca_decided = session->mca_decided;
+    decision_completed = session->decision_completed;
+    b_leg_started = session->b_leg_started;
+    pub_a = session->rtpengine_pub_a;
+    pub_b = session->rtpengine_pub_b;
+    re_connected = session->rtpengine_connected;
+    media_bypassed = session->media_bypassed;
+    torn_down = session->torn_down;
+    hairpin = session->a_hairpin_started ||
+              (session->update_a_acked && session->update_b_acked) ||
+              session->media_bypassed;
+    a_conf_ts = session->a_confirmed_ts;
+    b_orig_ts = session->b_originate_ts;
+    b_ans_ts = session->b_answer_ts;
+    b_prompt_ts = session->b_prompt_start_ts;
+    a_disc_ts = session->a_disconnect_ts;
+    b_disc_ts = session->b_disconnect_ts;
+    if (session->decision_digit != '\0') {
+        digit_s[0] = session->decision_digit;
+        digit_s[1] = '\0';
+    } else {
+        digit_s[0] = '\0';
+    }
+    if (session->a_invite_cb_ms > 0 && session->a_200_sent_ms > 0 &&
+        session->a_200_sent_ms >= session->a_invite_cb_ms)
+        setup_a_ms = (long)(session->a_200_sent_ms - session->a_invite_cb_ms);
+    call_a_id = (session->call_a_last != PJSUA_INVALID_ID)
+                    ? (int)session->call_a_last : -1;
+    call_b_id = (session->call_b_last != PJSUA_INVALID_ID)
+                    ? (int)session->call_b_last : -1;
+    CC_SESSION_UNLOCK(session);
+
+    cc_fmt_ts_or_empty(start_ts, start_s, sizeof(start_s));
+    cc_fmt_ts_or_empty(a_conf_ts, a_conf_s, sizeof(a_conf_s));
+    cc_fmt_ts_or_empty(b_orig_ts, b_orig_s, sizeof(b_orig_s));
+    cc_fmt_ts_or_empty(b_ans_ts, b_ans_s, sizeof(b_ans_s));
+    cc_fmt_ts_or_empty(b_prompt_ts, b_prompt_s, sizeof(b_prompt_s));
+    cc_fmt_ts_or_empty(connected_ts, conn_s, sizeof(conn_s));
+    cc_fmt_ts_or_empty(end_ts, end_s, sizeof(end_s));
+    cc_fmt_ts_or_empty(a_disc_ts, a_disc_s, sizeof(a_disc_s));
+    cc_fmt_ts_or_empty(b_disc_ts, b_disc_s, sizeof(b_disc_s));
+
+    a_end = a_disc_ts > 0 ? a_disc_ts : end_ts;
+    b_end = b_disc_ts > 0 ? b_disc_ts : end_ts;
+    total_duration = cc_dur_sec(end_ts, start_ts);
+    duration_a = cc_dur_sec(a_end, start_ts);
+    duration_b = b_ans_ts > 0 ? cc_dur_sec(b_end, b_ans_ts) : 0;
+    ring_duration_b = (b_orig_ts > 0 && b_ans_ts > 0)
+                          ? cc_dur_sec(b_ans_ts, b_orig_ts)
+                          : (b_orig_ts > 0 ? cc_dur_sec(b_end, b_orig_ts) : 0);
+    collect_duration = (b_prompt_ts > 0 && decision_completed)
+                           ? cc_dur_sec(end_ts, b_prompt_ts) : 0;
+    talk_duration = accepted ? billable_duration : 0;
+
+    CC_SLOG(3, session,
+               "[CALL-SUMMARY] icid=%s "
+               "caller=%s caller_raw=%s sponsor=%s sponsor_raw=%s "
+               "dialed_raw=%s matched_prefix=%s service_key=%s b_dial=%s "
+               "fundless=%d whitelisted=%d tx_flow=%d "
+               "status=%s reason=%s accepted=%d digit=%s mca_decided=%d "
+               "mode=%s onesided=%d "
+               "start=%s a_confirmed=%s b_originate=%s b_answer=%s "
+               "b_prompt=%s connected=%s end=%s "
+               "a_disconnect=%s b_disconnect=%s "
+               "total_duration=%ld billable_duration=%ld "
+               "duration_a=%ld duration_b=%ld ring_duration_b=%ld "
+               "collect_duration=%ld talk_duration=%ld setup_a_ms=%ld "
+               "b_originated=%d pub_a=%d pub_b=%d re_connected=%d "
+               "hairpin=%d media_bypassed=%d torn_down=%d",
+               icid[0] ? icid : "-",
+               caller[0] ? caller : "-",
+               caller_raw[0] ? caller_raw : "-",
+               sponsor[0] ? sponsor : "-",
+               sponsor_raw[0] ? sponsor_raw : "-",
+               dialed_raw[0] ? dialed_raw : "-",
+               matched_prefix[0] ? matched_prefix : "-",
+               service_key[0] ? service_key : "-",
+               b_dial[0] ? b_dial : "-",
+               fundless, whitelisted, tx_flow,
+               final_status && final_status[0] ? final_status : "-",
+               final_reason && final_reason[0] ? final_reason : "-",
+               accepted,
+               digit_s[0] ? digit_s : "-",
+               mca_decided,
+               cc_cfg_media_mode_name(),
+               cc_cfg_rtpengine_onesided(),
+               start_s[0] ? start_s : "-",
+               a_conf_s[0] ? a_conf_s : "-",
+               b_orig_s[0] ? b_orig_s : "-",
+               b_ans_s[0] ? b_ans_s : "-",
+               b_prompt_s[0] ? b_prompt_s : "-",
+               conn_s[0] ? conn_s : "-",
+               end_s[0] ? end_s : "-",
+               a_disc_s[0] ? a_disc_s : "-",
+               b_disc_s[0] ? b_disc_s : "-",
+               total_duration, billable_duration,
+               duration_a, duration_b, ring_duration_b,
+               collect_duration, talk_duration, setup_a_ms,
+               b_leg_started, pub_a, pub_b, re_connected,
+               hairpin, media_bypassed, torn_down);
+    (void)serial;
+    (void)call_id;
+    (void)call_a_id;
+    (void)call_b_id;
+    (void)re_call_id;
+}
+
 static void cc_session_finish_end(cc_session_t *session,
                                   const char *status,
                                   const char *reason)
@@ -2333,21 +2548,19 @@ static void cc_session_finish_end(cc_session_t *session,
     time_t connected_ts;
     time_t end_ts;
     long duration;
+    int skip_end_api;
 
     if (!session)
         return;
 
     CC_SESSION_LOCK(session);
 
-    PJ_LOG(2, (THIS_FILE,
-               "[CALL-END-ENTER] callId=%s end_reported=%d",
-               session->call_id,
-               session->end_reported));
+    CC_SLOG(2, session, "[CALL-END-ENTER] end_reported=%d",
+            session->end_reported);
 
     if (session->end_reported) {
-        PJ_LOG(2, (THIS_FILE,
-                   "[CALL-END-SKIP] callId=%s already reported — duplicate mark_end ignored",
-                   session->call_id));
+        CC_SLOG(2, session,
+                "[CALL-END-SKIP] already reported — duplicate mark_end ignored");
         CC_SESSION_UNLOCK(session);
         return;
     }
@@ -2395,6 +2608,26 @@ static void cc_session_finish_end(cc_session_t *session,
     start_ts = session->call_start_ts;
     connected_ts = session->call_connected_ts;
     end_ts = session->call_end_ts;
+    /*
+     * Skip End Call UDP / TalkXtra END for:
+     * - Incomplete/invalid dial (initiate never called).
+     * - Validation rejects whose reason is not in the End API enum
+     *   (udp2http → 400 VALIDATION_ERROR; initiate already recorded them).
+     * [CALL-END] / [CALL-SUMMARY] / RE delete still run below.
+     *
+     * End API accepts only: USER_ABANDONED, REJECTED_BY_SPONSOR, SYSTEM_ERROR,
+     * SPONSOR_UNREACHABLE_NOMCA/MCA, NO_ANSWER, NORMAL_CLEARING,
+     * ELIGIBILITY_TIMEOUT.
+     */
+    skip_end_api =
+        (strcmp(final_reason, "INCOMPLETE_NUMBER") == 0 ||
+         strcmp(final_reason, "INVALID_B_NUMBER") == 0 ||
+         strcmp(final_reason, "API_FAILURE") == 0 ||
+         strcmp(final_reason, "SPONSOR_BALANCE_FAIL") == 0 ||
+         strcmp(final_reason, "SPONSOR_DND_ACTIVE") == 0 ||
+         strcmp(final_reason, "SPONSOR_ROAMING") == 0 ||
+         strcmp(final_reason, "CALLER_BLACKLISTED") == 0 ||
+         strcmp(final_reason, "CALLER_ROAMING") == 0);
 
     session->end_reported = 1;
 
@@ -2405,17 +2638,41 @@ static void cc_session_finish_end(cc_session_t *session,
         cc_rtpengine_delete(session);
     }
 
-    PJ_LOG(3, (THIS_FILE,
-               "[CALL-END] callId=%s duration=%ld status=%s reason=%s start=%ld connected=%ld end=%ld",
-               call_id,
-               duration,
-               final_status,
-               final_reason,
-               (long)start_ts,
-               (long)connected_ts,
-               (long)end_ts));
+    CC_SLOG(3, session,
+            "[CALL-END] duration=%ld status=%s reason=%s "
+            "start=%ld connected=%ld end=%ld",
+            duration,
+            final_status,
+            final_reason,
+            (long)start_ts,
+            (long)connected_ts,
+            (long)end_ts);
+    (void)call_id;
 
-    cc_send_end_call_udp(session);
+    cc_session_log_call_summary(session,
+                                final_status,
+                                final_reason,
+                                start_ts,
+                                connected_ts,
+                                end_ts,
+                                duration);
+
+    if (skip_end_api) {
+        const char *skip_why =
+            (strcmp(final_reason, "INCOMPLETE_NUMBER") == 0 ||
+             strcmp(final_reason, "INVALID_B_NUMBER") == 0)
+            ? "initiate never called (invalid/incomplete number)"
+            : "validation reject — End API suppressed";
+        PJ_LOG(3, (THIS_FILE,
+                   "[END-API-SKIP] callId=%s reason=%s — %s",
+                   call_id,
+                   final_reason,
+                   skip_why));
+    } else if (cc_talkxtra_is_flow(session)) {
+        cc_talkxtra_send_end(session);
+    } else {
+        cc_send_end_call_udp(session);
+    }
 }
 
 void cc_session_mark_end(cc_session_t *session,

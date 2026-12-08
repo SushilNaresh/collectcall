@@ -9,6 +9,7 @@
 #include "utils.h"
 #include "worker.h"
 #include "handlers.h"
+#include "talkxtra.h"
 
 #include <pjsip-ua/sip_inv.h>
 #include <pjmedia/sdp.h>
@@ -32,49 +33,27 @@
 #define CC_NG_COOKIE_MAX  64
 
 /*
- * Per-thread ng UDP sockets: concurrent offer/answer/delete no longer serialize
- * on one g_sock_lock (that capped A-answer CPS under load). Each worker/SIP
- * thread gets its own fd; cookies still demux replies on that socket.
+ * One process-wide ng UDP socket. Cookies demux replies. send+recv is
+ * serialized with g_ng_lock so concurrent workers cannot steal each other's
+ * reply. Previously each worker/SIP thread opened its own unbound SOCK_DGRAM
+ * (TLS), which looked like a new ephemeral source port on every new thread
+ * and inflated ss/netstat on the B2BUA side.
  */
-static pthread_key_t    g_sock_key;
-static pthread_once_t   g_sock_key_once = PTHREAD_ONCE_INIT;
+static int              g_ng_sock = -1;
+static pthread_mutex_t  g_ng_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_int       g_ng_ready = 0;
 static struct sockaddr_in g_dst;
 static atomic_uint      g_cookie_seq = 1;
 
-static void ng_sock_dtor(void *p)
+static int ng_sock_open(void)
 {
-    int *fd = (int *)p;
-    if (!fd)
-        return;
-    if (*fd >= 0)
-        close(*fd);
-    free(fd);
-}
-
-static void ng_sock_key_init(void)
-{
-    (void)pthread_key_create(&g_sock_key, ng_sock_dtor);
-}
-
-static int ng_sock_get(void)
-{
-    int *slot;
     int fd;
     int timeout_ms;
     struct timeval tv;
 
-    if (!atomic_load_explicit(&g_ng_ready, memory_order_acquire))
-        return -1;
-
-    pthread_once(&g_sock_key_once, ng_sock_key_init);
-    slot = (int *)pthread_getspecific(g_sock_key);
-    if (slot && *slot >= 0)
-        return *slot;
-
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) {
-        PJ_LOG(1, (THIS_FILE, "[RTPENGINE] per-thread socket() failed: %s",
+        PJ_LOG(1, (THIS_FILE, "[RTPENGINE] ng socket() failed: %s",
                    strerror(errno)));
         return -1;
     }
@@ -83,21 +62,6 @@ static int ng_sock_get(void)
     tv.tv_usec = (timeout_ms % 1000) * 1000;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    if (!slot) {
-        slot = (int *)malloc(sizeof(*slot));
-        if (!slot) {
-            close(fd);
-            return -1;
-        }
-        *slot = -1;
-        if (pthread_setspecific(g_sock_key, slot) != 0) {
-            close(fd);
-            free(slot);
-            return -1;
-        }
-    }
-    *slot = fd;
     return fd;
 }
 
@@ -113,6 +77,7 @@ typedef struct cc_re_map {
 } cc_re_map_t;
 static cc_re_map_t     *g_re_map[CC_RE_BUCKETS];
 static pthread_mutex_t  g_re_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int      g_re_map_count = 0;
 
 /* telephone-event PT 120: MicroSIP/many softphones answer with 120.
  * Offering only 101 made RE log "stray answer codec ...(120)" and set
@@ -342,12 +307,14 @@ static void re_map_add(cc_session_t *s)
     n->next = g_re_map[b];
     g_re_map[b] = n;
     pthread_mutex_unlock(&g_re_map_lock);
+    atomic_fetch_add_explicit(&g_re_map_count, 1, memory_order_relaxed);
 }
 
 static void re_map_del(cc_session_t *s)
 {
     unsigned b;
     cc_re_map_t **pp;
+    int removed = 0;
 
     if (!s)
         return;
@@ -358,10 +325,18 @@ static void re_map_del(cc_session_t *s)
             cc_re_map_t *gone = *pp;
             *pp = gone->next;
             free(gone);
+            removed = 1;
             break;
         }
     }
     pthread_mutex_unlock(&g_re_map_lock);
+    if (removed)
+        atomic_fetch_sub_explicit(&g_re_map_count, 1, memory_order_relaxed);
+}
+
+int cc_rtpengine_re_map_count(void)
+{
+    return atomic_load_explicit(&g_re_map_count, memory_order_relaxed);
 }
 
 static cc_session_t *re_map_find(unsigned serial)
@@ -444,15 +419,19 @@ pj_status_t cc_rtpengine_init(void)
         return PJ_EINVAL;
     }
 
-    pthread_once(&g_sock_key_once, ng_sock_key_init);
+    g_ng_sock = ng_sock_open();
+    if (g_ng_sock < 0)
+        return PJ_EUNKNOWN;
+
     atomic_store_explicit(&g_ng_ready, 1, memory_order_release);
 
     PJ_LOG(3, (THIS_FILE,
                "[RTPENGINE] ng client %s:%d timeout_ms=%d dtmf_dest=%s "
-               "(per-thread UDP sockets)",
+               "(shared UDP socket fd=%d)",
                host, cc_cfg_rtpengine_port(),
                cc_cfg_rtpengine_timeout_ms(),
-               cc_cfg_rtpengine_dtmf_dest()));
+               cc_cfg_rtpengine_dtmf_dest(),
+               g_ng_sock));
     PJ_LOG(3, (THIS_FILE,
                "[RTPENGINE] DTMF sink policy=late-attach "
                "B=collect-prompt-start A=mca-wait-start; "
@@ -464,6 +443,12 @@ pj_status_t cc_rtpengine_init(void)
                    "B digit 1/2 will be ignored (accept/reject broken)",
                    cc_cfg_rtpengine_dtmf_dest()));
         atomic_store_explicit(&g_ng_ready, 0, memory_order_release);
+        pthread_mutex_lock(&g_ng_lock);
+        if (g_ng_sock >= 0) {
+            close(g_ng_sock);
+            g_ng_sock = -1;
+        }
+        pthread_mutex_unlock(&g_ng_lock);
         return PJ_EUNKNOWN;
     }
     return PJ_SUCCESS;
@@ -471,17 +456,14 @@ pj_status_t cc_rtpengine_init(void)
 
 void cc_rtpengine_shutdown(void)
 {
-    int *slot;
-
     dtmf_listen_stop();
     atomic_store_explicit(&g_ng_ready, 0, memory_order_release);
-    /* Close this thread's socket; other threads close via pthread_key dtor. */
-    pthread_once(&g_sock_key_once, ng_sock_key_init);
-    slot = (int *)pthread_getspecific(g_sock_key);
-    if (slot && *slot >= 0) {
-        close(*slot);
-        *slot = -1;
+    pthread_mutex_lock(&g_ng_lock);
+    if (g_ng_sock >= 0) {
+        close(g_ng_sock);
+        g_ng_sock = -1;
     }
+    pthread_mutex_unlock(&g_ng_lock);
 }
 
 static void be_flags_extra(be_buf_t *b, const char *extra_flag)
@@ -571,12 +553,13 @@ static int ng_transact(const char *req, size_t req_len,
     ssize_t nsend, nrecv;
     int attempts;
     int sock;
+    int rc = -1;
     struct sockaddr_in from;
     socklen_t fromlen;
 
-    sock = ng_sock_get();
-    if (sock < 0)
+    if (!atomic_load_explicit(&g_ng_ready, memory_order_acquire))
         return -1;
+
     pkt_need = cookie_len + 1 + req_len;
     if (pkt_need > CC_NG_MAX_PKT)
         return -1;
@@ -593,12 +576,21 @@ static int ng_transact(const char *req, size_t req_len,
     pkt[cookie_len] = ' ';
     memcpy(pkt + cookie_len + 1, req, req_len);
 
-    /* No global lock — each thread uses its own socket. */
+    /* Hold lock for send+recv so replies cannot be stolen by another thread. */
+    pthread_mutex_lock(&g_ng_lock);
+    sock = g_ng_sock;
+    if (sock < 0) {
+        pthread_mutex_unlock(&g_ng_lock);
+        free(pkt);
+        return -1;
+    }
+
     nsend = sendto(sock, pkt, pkt_need, 0,
                    (struct sockaddr *)&g_dst, sizeof(g_dst));
     free(pkt);
     if (nsend < 0) {
         PJ_LOG(1, (THIS_FILE, "[RTPENGINE] sendto failed: %s", strerror(errno)));
+        pthread_mutex_unlock(&g_ng_lock);
         return -1;
     }
 
@@ -610,7 +602,7 @@ static int ng_transact(const char *req, size_t req_len,
         if (nrecv < 0) {
             PJ_LOG(1, (THIS_FILE, "[RTPENGINE] recv timeout/error: %s",
                        strerror(errno)));
-            return -1;
+            break;
         }
         if ((size_t)nrecv > cookie_len &&
             memcmp(resp, cookie, cookie_len) == 0 &&
@@ -618,11 +610,14 @@ static int ng_transact(const char *req, size_t req_len,
         {
             resp[nrecv] = '\0';
             *resp_len = (size_t)nrecv;
-            return 0;
+            rc = 0;
+            break;
         }
     }
-    PJ_LOG(1, (THIS_FILE, "[RTPENGINE] no matching ng reply for cookie"));
-    return -1;
+    pthread_mutex_unlock(&g_ng_lock);
+    if (rc != 0 && attempts >= 8)
+        PJ_LOG(1, (THIS_FILE, "[RTPENGINE] no matching ng reply for cookie"));
+    return rc;
 }
 
 /* ng_command* return: 0 ok, -1 error, -2 call already gone on RE (optional soft). */
@@ -1475,9 +1470,10 @@ pj_status_t cc_rtpengine_offer(cc_session_t *s, const char *sdp)
     }
     CC_SESSION_UNLOCK(s);
 
-    PJ_LOG(3, (THIS_FILE,
-               "[RTPENGINE] offer ok call-id=%s B-facing %s:%d dtmf_dest=%s",
-               call_id, ep.ip, ep.port, cc_cfg_rtpengine_dtmf_dest()));
+    CC_SLOG(3, s,
+            "[RTPENGINE] offer ok B-facing %s:%d dtmf_dest=%s",
+            ep.ip, ep.port, cc_cfg_rtpengine_dtmf_dest());
+    (void)call_id;
 
     /*
      * Seed A-facing ports immediately so the A-leg 200 OK can advertise
@@ -1689,12 +1685,13 @@ pj_status_t cc_rtpengine_publish_leg(cc_session_t *s, int for_a_leg,
     if (for_a_leg)
         stamp_dtmf_log_dest(s);
 
-    PJ_LOG(3, (THIS_FILE,
-               "[RTPENGINE] publish %s ok call-id=%s facing %s:%d "
-               "(codec.accept=PCMA,telephone-event; "
-               "DTMF sink deferred — late-attach %s)",
-               for_a_leg ? "A" : "B", call_id, ep.ip, ep.port,
-               for_a_leg ? "A@MCA-only" : "B@collect-prompt"));
+    CC_SLOG(3, s,
+            "[RTPENGINE] publish %s ok facing %s:%d "
+            "(codec.accept=PCMA,telephone-event; "
+            "DTMF sink deferred — late-attach %s)",
+            for_a_leg ? "A" : "B", ep.ip, ep.port,
+            for_a_leg ? "A@MCA-only" : "B@collect-prompt");
+    (void)call_id;
     return PJ_SUCCESS;
 }
 
@@ -1786,10 +1783,11 @@ pj_status_t cc_rtpengine_create_invite_b(cc_session_t *s)
         }
         CC_SESSION_UNLOCK(s);
 
-        PJ_LOG(3, (THIS_FILE,
-                   "[RTPENGINE] create invite B ok call-id=%s B-facing %s:%d "
-                   "(codec.offer=PCMA,telephone-event te_pt=%d)",
-                   call_id, ep.ip, ep.port, te_pt));
+        CC_SLOG(3, s,
+                "[RTPENGINE] create invite B ok B-facing %s:%d "
+                "(codec.offer=PCMA,telephone-event te_pt=%d)",
+                ep.ip, ep.port, te_pt);
+        (void)call_id;
     }
     free(sdp_out);
     return PJ_SUCCESS;
@@ -1819,14 +1817,21 @@ static void rtpengine_dtmf_sink_attach(cc_session_t *s, int for_a_leg,
         return;
 
     CC_SESSION_LOCK(s);
-    if (s->rtpengine_deleted || s->torn_down ||
-        s->rtpengine_call_id[0] == '\0')
+    /*
+     * B-unreachable MCA sets torn_down=1 before play so mark_end stays
+     * deferred — RE must stay up for UNAVAILABLE + digit window. Allow A
+     * sink while mca_waiting; still refuse if RE already deleted.
+     */
+    if (s->rtpengine_deleted || s->rtpengine_call_id[0] == '\0' ||
+        (s->torn_down && !(for_a_leg && s->mca_waiting)))
     {
+        const char *skip =
+            s->rtpengine_deleted ? "rtpengine_deleted" :
+            (s->rtpengine_call_id[0] == '\0' ? "no call-id" : "torn_down");
         CC_SESSION_UNLOCK(s);
         PJ_LOG(3, (THIS_FILE,
-                   "[RTPENGINE] DTMF sink %s ATTACH skip reason=%s — "
-                   "session gone/deleted",
-                   leg, why));
+                   "[RTPENGINE] DTMF sink %s ATTACH skip reason=%s — %s",
+                   leg, why, skip));
         return;
     }
     if (for_a_leg) {
@@ -1945,15 +1950,21 @@ static void rtpengine_dtmf_sink_attach(cc_session_t *s, int for_a_leg,
     }
 
     CC_SESSION_LOCK(s);
-    if (s->rtpengine_deleted || s->torn_down) {
+    /* Same MCA exception as attach entry: torn_down during mca_waiting is
+     * intentional (B-unreachable deferred mark_end) — keep the sink. */
+    if (s->rtpengine_deleted ||
+        (s->torn_down && !(for_a_leg && s->mca_waiting)))
+    {
+        const char *skip =
+            s->rtpengine_deleted ? "rtpengine_deleted" : "torn_down";
         CC_SESSION_UNLOCK(s);
         (void)ng_command_flag2("unsubscribe", call_id, party_tag, sink_tag,
                                NULL, 0, NULL, NULL, 0, NULL, 0, "directional",
                                0, NULL, NULL, NULL);
         PJ_LOG(2, (THIS_FILE,
                    "[RTPENGINE] DTMF sink %s ATTACH aborted reason=%s "
-                   "call-id=%s sink-tag=%s — session gone after subscribe",
-                   leg, why, call_id, sink_tag));
+                   "call-id=%s sink-tag=%s — %s after subscribe",
+                   leg, why, call_id, sink_tag, skip));
         return;
     }
     snprintf(stored_tag, stored_cap, "%s", sink_tag);
@@ -2151,12 +2162,13 @@ pj_status_t cc_rtpengine_create_answer_b(cc_session_t *s, const char *sdp)
     }
     CC_SESSION_UNLOCK(s);
 
-    PJ_LOG(3, (THIS_FILE,
-               "[RTPENGINE] create answer B ok call-id=%s "
-               "(codec.accept=PCMA,telephone-event media-echo=blackhole; "
-               "DTMF sink deferred — late-attach B@collect-prompt) "
-               "B-facing %s:%d",
-               call_id, ep_ip, ep_port));
+    CC_SLOG(3, s,
+            "[RTPENGINE] create answer B ok "
+            "(codec.accept=PCMA,telephone-event media-echo=blackhole; "
+            "DTMF sink deferred — late-attach B@collect-prompt) "
+            "B-facing %s:%d",
+            ep_ip, ep_port);
+    (void)call_id;
     return PJ_SUCCESS;
 }
 
@@ -2235,9 +2247,8 @@ pj_status_t cc_rtpengine_connect_ab(cc_session_t *s)
     s->rtpengine_connected = 1;
     CC_SESSION_UNLOCK(s);
 
-    PJ_LOG(3, (THIS_FILE,
-               "[RTPENGINE] connect ok call-id=%s %s <-> %s",
-               call_id, from_tag, to_tag));
+    CC_SLOG(3, s, "[RTPENGINE] connect ok %s <-> %s", from_tag, to_tag);
+    (void)call_id;
     return PJ_SUCCESS;
 }
 
@@ -2622,6 +2633,13 @@ void cc_rtpengine_delete(cc_session_t *s)
         return;
 
     CC_SESSION_LOCK(s);
+    /*
+     * re_map_add() runs in prepare_session() before ng success. If publish/
+     * offer fails after prepare, offered/pub_a stay 0 and the old early-
+     * return skipped re_map_del → one calloc'd map node (+ dangling
+     * session*) per failed call. Always drop the map entry whenever a
+     * call-id was assigned.
+     */
     if ((s->rtpengine_offered || s->rtpengine_pub_a) && !s->rtpengine_deleted &&
         s->rtpengine_call_id[0] != '\0')
     {
@@ -2631,13 +2649,16 @@ void cc_rtpengine_delete(cc_session_t *s)
         s->rtpengine_deleted = 1;
         s->rtpengine_media_blocked = 0;
         do_it = 1;
+    } else if (s->rtpengine_call_id[0] != '\0' && !s->rtpengine_deleted) {
+        /* Prepared but never successfully offered/published — map only. */
+        s->rtpengine_deleted = 1;
     }
     CC_SESSION_UNLOCK(s);
 
+    re_map_del(s);
+
     if (!do_it)
         return;
-
-    re_map_del(s);
 
     if (!cc_rtpengine_enabled())
         return;
@@ -2659,19 +2680,16 @@ void cc_rtpengine_delete(cc_session_t *s)
     raw[0] = '\0';
     rc = ng_command_soft_gone("delete", call_id, from_tag, NULL, NULL, 0,
                               NULL, 0, raw, sizeof(raw));
-    PJ_LOG(3, (THIS_FILE,
-               "[RTPENGINE] delete call-id=%s from-tag=%s rc=%d%s%s",
-               call_id, from_tag[0] ? from_tag : "-", rc,
-               raw[0] ? " " : "", raw[0] ? raw : ""));
+    CC_SLOG(3, s, "[RTPENGINE] delete from-tag=%s rc=%d%s%s",
+            from_tag[0] ? from_tag : "-", rc,
+            raw[0] ? " " : "", raw[0] ? raw : "");
 
     if (onesided && to_tag[0] != '\0') {
         raw[0] = '\0';
         rc = ng_command_soft_gone("delete", call_id, to_tag, NULL, NULL, 0,
                                   NULL, 0, raw, sizeof(raw));
-        PJ_LOG(4, (THIS_FILE,
-                   "[RTPENGINE] delete B-tag call-id=%s from-tag=%s rc=%d%s%s",
-                   call_id, to_tag, rc, raw[0] ? " " : "",
-                   raw[0] ? raw : ""));
+        CC_SLOG(4, s, "[RTPENGINE] delete B-tag from-tag=%s rc=%d%s%s",
+                to_tag, rc, raw[0] ? " " : "", raw[0] ? raw : "");
     }
 
     if (onesided && stamp && from_tag[0] != '\0') {
@@ -2679,11 +2697,8 @@ void cc_rtpengine_delete(cc_session_t *s)
         raw[0] = '\0';
         rc = ng_command_soft_gone("delete", call_id, stamp_tag, NULL, NULL, 0,
                                   NULL, 0, raw, sizeof(raw));
-        PJ_LOG(4, (THIS_FILE,
-                   "[RTPENGINE] delete stamp-tag call-id=%s from-tag=%s "
-                   "rc=%d%s%s",
-                   call_id, stamp_tag, rc, raw[0] ? " " : "",
-                   raw[0] ? raw : ""));
+        CC_SLOG(4, s, "[RTPENGINE] delete stamp-tag from-tag=%s rc=%d%s%s",
+                stamp_tag, rc, raw[0] ? " " : "", raw[0] ? raw : "");
     }
 }
 
@@ -2843,10 +2858,10 @@ pj_status_t cc_rtpengine_play(cc_session_t *s, int for_a_leg,
     else if (duration_ms && *duration_ms <= 0)
         *duration_ms = 4000;
 
-    PJ_LOG(3, (THIS_FILE,
-               "[RTPENGINE] play %s-leg file=%s duration_ms=%d loop=%d",
-               for_a_leg ? "A" : "B", file,
-               duration_ms ? *duration_ms : 0, loop));
+    CC_SLOG(3, s,
+            "[RTPENGINE] play %s-leg file=%s duration_ms=%d loop=%d",
+            for_a_leg ? "A" : "B", file,
+            duration_ms ? *duration_ms : 0, loop);
     st = PJ_SUCCESS;
 play_out:
     free(req);
@@ -3124,7 +3139,8 @@ static void *dtmf_thread_main(void *arg)
         snprintf(to_tag, sizeof(to_tag), "%s", s->rtpengine_to_tag);
         call_a = s->call_a;
         call_b = s->call_b;
-        mca_waiting = s->mca_waiting;
+        /* TalkXtra menu collects A's digit the same way MCA does. */
+        mca_waiting = s->mca_waiting || s->tx_phase == CC_TX_MENU;
         accepted = s->accepted;
         CC_SESSION_UNLOCK(s);
 

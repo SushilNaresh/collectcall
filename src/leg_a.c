@@ -13,6 +13,7 @@
 #include "runtime_config.h"
 #include "rtpengine.h"
 #include "worker.h"
+#include "talkxtra.h"
 
 #include <pjsua-lib/pjsua.h>
 #include <pjsip/sip_util.h>
@@ -419,10 +420,9 @@ pjsua_call_id leg_a_on_call_state(pjsua_call_id call_id,
         return PJSUA_INVALID_ID;
     }
 
-    PJ_LOG(3, (THIS_FILE, "[A] call_id=%d state=%.*s reason=%.*s",
-               call_id,
-               (int)ci.state_text.slen, ci.state_text.ptr,
-               (int)ci.last_status_text.slen, ci.last_status_text.ptr));
+    CC_SLOG(3, session, "[A] state=%.*s reason=%.*s",
+            (int)ci.state_text.slen, ci.state_text.ptr,
+            (int)ci.last_status_text.slen, ci.last_status_text.ptr);
 
     if (ci.state == PJSIP_INV_STATE_CONFIRMED) {
         /*
@@ -439,6 +439,8 @@ pjsua_call_id leg_a_on_call_state(pjsua_call_id call_id,
             long long now = cc_monotonic_ms();
             CC_SESSION_LOCK(session);
             session->a_confirmed_ms = now;
+            if (session->a_confirmed_ts == 0)
+                session->a_confirmed_ts = time(NULL);
             advertised = session->rtpengine_a_advertised;
             offer_pending = session->rtpengine_a_offer_pending;
             if (session->a_invite_cb_ms > 0)
@@ -489,8 +491,8 @@ pjsua_call_id leg_a_on_call_state(pjsua_call_id call_id,
         pjsua_player_id player_a = PJSUA_INVALID_ID;
         pjsua_call_id b;
         int already_accepted;
-        int start_teardown = 0;
-        int need_deferred_end = 0;
+        int was_mca_waiting = 0;
+        int need_end = 0;
         char status[32];
         char reason[64];
 
@@ -500,7 +502,16 @@ pjsua_call_id leg_a_on_call_state(pjsua_call_id call_id,
             session->player_a = PJSUA_INVALID_ID;
         }
         session->a_prompt_starting = 0;
+        /* Capture before clear: B-drop-before-accept arms MCA with torn_down=1
+         * and empty final_status; A BYE during that window used to skip CDR. */
+        was_mca_waiting = session->mca_waiting;
         session->mca_waiting = 0;
+        /*
+         * A is gone — clear treatment so maybe_finalize is not blocked for
+         * the full MCA / treatment timer. Stale HANGUP_A_ONLY / MCA_WAIT
+         * still run; mark_end is idempotent via end_reported.
+         */
+        session->a_treatment_running = 0;
         session->a_on_hold = 0;
         {
             pjsua_player_id hold_pid = session->hold_player_b;
@@ -515,17 +526,52 @@ pjsua_call_id leg_a_on_call_state(pjsua_call_id call_id,
         already_accepted = session->accepted;
         b = session->call_b;
 
-        if (!session->torn_down) {
-            session->torn_down = 1;
-            start_teardown = 1;
-        } else if (!session->end_reported && session->final_status[0] != '\0') {
-            /* Deferred-treatment path (validation / DTMF timeout / MCA / …):
-             * A hung up before HANGUP_A_ONLY — emit stored CDR now. */
-            snprintf(status, sizeof(status), "%s", session->final_status);
-            snprintf(reason, sizeof(reason), "%s", session->final_reason);
-            need_deferred_end = 1;
+        /*
+         * Always emit end_call once if not yet reported.
+         * - Fresh teardown: COMPLETED / USER_ABANDONED.
+         * - Deferred treatment (validation / DTMF timeout / ring / MCA digit):
+         *   use stored final_*.
+         * - Auto-MCA announce after B drop: final_* already
+         *   SPONSOR_UNREACHABLE_MCA (A BYE mid-prompt keeps that reason).
+         * - Any other torn_down + empty final_*: still CDR (do not drop).
+         */
+        if (!session->end_reported) {
+            need_end = 1;
+            if (!session->torn_down) {
+                session->torn_down = 1;
+                if (already_accepted) {
+                    snprintf(status, sizeof(status), "COMPLETED");
+                    snprintf(reason, sizeof(reason), "NORMAL_CLEARING");
+                } else {
+                    snprintf(status, sizeof(status), "CANCELLED");
+                    snprintf(reason, sizeof(reason), "USER_ABANDONED");
+                }
+            } else if (session->final_status[0] != '\0') {
+                snprintf(status, sizeof(status), "%s", session->final_status);
+                snprintf(reason, sizeof(reason), "%s", session->final_reason);
+            } else if (was_mca_waiting) {
+                /* Legacy MCA digit-window path; auto-MCA now stamps final_*
+                 * before the announce so this branch is rarely hit. */
+                snprintf(status, sizeof(status), "FAILED");
+                snprintf(reason, sizeof(reason), "SPONSOR_UNREACHABLE_MCA");
+                PJ_LOG(3, (THIS_FILE,
+                           "[A] disconnect during MCA wait — emit "
+                           "SPONSOR_UNREACHABLE_MCA"));
+            } else if (already_accepted) {
+                snprintf(status, sizeof(status), "COMPLETED");
+                snprintf(reason, sizeof(reason), "NORMAL_CLEARING");
+            } else {
+                snprintf(status, sizeof(status), "CANCELLED");
+                snprintf(reason, sizeof(reason), "USER_ABANDONED");
+                PJ_LOG(3, (THIS_FILE,
+                           "[A] disconnect with torn_down and empty final_* — "
+                           "emit USER_ABANDONED"));
+            }
         }
         CC_SESSION_UNLOCK(session);
+
+        if (was_mca_waiting)
+            cc_rtpengine_dtmf_sink_detach(session, 1, "a-disconnect-mca");
 
         if (player_a != PJSUA_INVALID_ID) {
             PJ_LOG(3, (THIS_FILE, "[VOICE] Stop A waiting prompt"));
@@ -534,15 +580,32 @@ pjsua_call_id leg_a_on_call_state(pjsua_call_id call_id,
 
         cc_session_invalidate_a(session, call_id);
 
-        if (start_teardown) {
-            if (already_accepted)
-                cc_session_mark_end(session, "COMPLETED", "NORMAL_CLEARING");
-            else
-                cc_session_mark_end(session, "CANCELLED", "USER_ABANDONED");
+        /*
+         * Late-store sweep. Between the first unlock above and
+         * invalidate_a, session->call_a was still current, so an in-flight
+         * prompt/MCA/MOH start on another thread could pass its
+         * call_a == call_id guard and store a new player_a (window widened by
+         * ng round-trips in stop_wav / sink detach). After invalidate_a no
+         * store can succeed, so take whatever landed in that window now.
+         * Otherwise it survives to cc_session_destroy.
+         */
+        {
+            pjsua_player_id late_a = PJSUA_INVALID_ID;
+            CC_SESSION_LOCK(session);
+            if (session->player_a != PJSUA_INVALID_ID) {
+                late_a = session->player_a;
+                session->player_a = PJSUA_INVALID_ID;
+            }
+            CC_SESSION_UNLOCK(session);
+            if (late_a != PJSUA_INVALID_ID) {
+                PJ_LOG(3, (THIS_FILE,
+                           "[VOICE] Stop A prompt stored during disconnect "
+                           "window slot=%d", late_a));
+                cc_stop_wav(late_a, PJSUA_INVALID_ID);
+            }
+        }
 
-            if (cc_session_call_is_current(session, b, 0))
-                cc_safe_hangup(b, PJSIP_SC_OK);
-        } else if (need_deferred_end) {
+        if (need_end) {
             cc_session_mark_end(session, status, reason);
             if (cc_session_call_is_current(session, b, 0))
                 cc_safe_hangup(b, PJSIP_SC_OK);
@@ -628,6 +691,14 @@ void leg_a_on_media_state(pjsua_call_id call_id, cc_session_t *session)
                                       PJSIP_SC_NOT_FOUND);
         return;
     }
+    /* TalkXtra owns A's audio (profile wait, menu, hold note). */
+    if (session->tx_phase != CC_TX_NONE) {
+        CC_SESSION_UNLOCK(session);
+        PJ_LOG(4, (THIS_FILE,
+                   "[TALKXTRA] A media ready — waiting prompt suppressed"));
+        cc_talkxtra_on_a_media_ready(session, call_id);
+        return;
+    }
     /*
      * Do not block on torn_down alone: ineligible sets torn_down before
      * treatment, but A still needs WAITING (1.1) before 1.45. Skip only when
@@ -660,7 +731,7 @@ void leg_a_on_media_state(pjsua_call_id call_id, cc_session_t *session)
         pjsua_player_id pid;
         int keep_player = 0;
 
-        PJ_LOG(3, (THIS_FILE, "[VOICE] Start A waiting prompt: %s", waiting_path));
+        CC_SLOG(3, session, "[VOICE] Start A waiting prompt: %s", waiting_path);
         pid = cc_start_wav(call_id, waiting_path, PJ_FALSE);
 
         CC_SESSION_LOCK(session);
@@ -678,9 +749,9 @@ void leg_a_on_media_state(pjsua_call_id call_id, cc_session_t *session)
 
         if (keep_player) {
             int wait_ms = cc_wav_player_duration_ms(pid);
-            PJ_LOG(3, (THIS_FILE,
-                       "[A] Waiting WAV started (one-shot) player=%d duration=%dms",
-                       pid, wait_ms));
+            CC_SLOG(3, session,
+                    "[A] Waiting WAV started (one-shot) player=%d duration=%dms",
+                    pid, wait_ms);
             CC_SESSION_LOCK(session);
             session->a_prompt_done = 0;
             session->a_prompt_duration_ms = wait_ms;
@@ -904,13 +975,40 @@ void leg_a_play_prompt_then_hangup(cc_session_t *session,
         player_a = ensure_a_waiting_for_treatment(session, &wait_ms, tag_name);
     }
 
-    PJ_LOG(3, (THIS_FILE,
-               "[VOICE] Play A prompt=%s then hangup (after waiting %dms): %s",
-               tag_name, wait_ms, path));
+    CC_SLOG(3, session,
+            "[VOICE] Play A prompt=%s then hangup (after waiting %dms): %s",
+            tag_name, wait_ms, path);
     spawn_wav_hangup(session, path, code, player_a, wait_ms);
 }
 
-/* ── MCA flow: play UNAVAILABLE, wait for A DTMF 1, then MCA API ─────────── */
+void leg_a_play_prompt_now_then_hangup(cc_session_t *session,
+                                       cc_prompt_tag_t tag,
+                                       pjsip_status_code code)
+{
+    pjsua_player_id old_a = PJSUA_INVALID_ID;
+    pjsua_player_id hold_a = PJSUA_INVALID_ID;
+    const char *path = cc_prompt_get_path(tag);
+
+    CC_SESSION_LOCK(session);
+    old_a = session->player_a;
+    session->player_a = PJSUA_INVALID_ID;
+    session->a_prompt_starting = 0;
+    hold_a = session->hold_player_a;
+    session->hold_player_a = PJSUA_INVALID_ID;
+    CC_SESSION_UNLOCK(session);
+
+    if (old_a != PJSUA_INVALID_ID)
+        cc_stop_wav(old_a, PJSUA_INVALID_ID);
+    if (hold_a != PJSUA_INVALID_ID)
+        cc_stop_wav(hold_a, PJSUA_INVALID_ID);
+
+    PJ_LOG(3, (THIS_FILE,
+               "[VOICE] Play A prompt=%s then hangup (immediate): %s",
+               cc_prompt_tag_name(tag), path));
+    spawn_wav_hangup(session, path, code, PJSUA_INVALID_ID, 0);
+}
+
+/* ── MCA announce (auto-send, no A DTMF consent) ─────────────────────────── */
 
 void leg_a_renegotiate_prompt_direction(cc_session_t *session, int dir)
 {
@@ -975,115 +1073,42 @@ void leg_a_renegotiate_prompt_direction(cc_session_t *session, int dir)
 
 void leg_a_play_mca_wait(cc_session_t *session, cc_prompt_tag_t prompt_tag)
 {
-    cc_event_t ev;
-    pjsua_call_id call_a;
-    int wait_ms = 0;
-    pjsua_player_id old_player;
-    pjsua_player_id mca_pid = PJSUA_INVALID_ID;
+    int treatment_armed = 0;
     const char *path;
 
-    /* A now needs both its own audio path and its DTMF: if the collect
-     * phase left A's media blocked, digit 1 would never arrive. */
+    if (!session)
+        return;
+
+    /*
+     * Product 2026-11-18: no A DTMF consent for MCA.
+     * Play announce once (UNAVAILABLE→12.wav / BUSY→1.8.wav), always report
+     * End reason SPONSOR_UNREACHABLE_MCA — including if A BYEs mid-prompt
+     * (final_* stamped before play so DISCONNECTED uses stored reason).
+     */
     cc_rtpengine_unblock_media(session);
 
-    /* Restore sendrecv so A can send RFC2833 during MCA window. */
-    leg_a_renegotiate_prompt_direction(session, 2);
-
-    old_player = take_a_waiting_prompt(session, &wait_ms, "mca-wait");
-    (void)wait_ms;
-    /* Interrupt MOH / waiting WAV immediately so UNAVAILABLE can start. */
-    if (old_player != PJSUA_INVALID_ID) {
-        PJ_LOG(3, (THIS_FILE, "[VOICE] Stop A waiting prompt before treatment: mca-wait"));
-        cc_stop_wav(old_player, PJSUA_INVALID_ID);
-    }
-
     CC_SESSION_LOCK(session);
-    if (session->a_treatment_running ||
-        session->call_a == PJSUA_INVALID_ID)
-    {
-        CC_SESSION_UNLOCK(session);
-        PJ_LOG(3, (THIS_FILE, "[MCA] skipped: treatment running or no A-leg"));
-        return;
-    }
-    session->a_treatment_running = 1;
-    session->mca_waiting = 1;
-    session->mca_decided = 0;
-    call_a = session->call_a;
+    snprintf(session->final_status, sizeof(session->final_status), "FAILED");
+    snprintf(session->final_reason, sizeof(session->final_reason),
+             "SPONSOR_UNREACHABLE_MCA");
+    session->mca_waiting = 0;
+    session->mca_decided = 1; /* auto-send MCA */
     CC_SESSION_UNLOCK(session);
-
-    /* A DTMF only during MCA wait — attach discard sink for this window. */
-    cc_rtpengine_dtmf_sink_attach(session, 1, "mca-wait-start");
 
     path = cc_prompt_get_path(prompt_tag);
     PJ_LOG(3, (THIS_FILE,
-               "[MCA] start prompt=%s path=%s on A call=%d (one-shot)",
-               cc_prompt_tag_name(prompt_tag), path, call_a));
-    mca_pid = cc_start_wav(call_a, path, PJ_FALSE);
-    {
-        int stored = 0;
-        if (mca_pid != PJSUA_INVALID_ID) {
-            CC_SESSION_LOCK(session);
-            if (session->call_a == call_a && session->player_a == PJSUA_INVALID_ID) {
-                session->player_a = mca_pid;
-                stored = 1;
-            }
-            CC_SESSION_UNLOCK(session);
-            if (!stored) {
-                cc_stop_wav(mca_pid, PJSUA_INVALID_ID);
-                mca_pid = PJSUA_INVALID_ID;
-            }
-        } else {
-            PJ_LOG(1, (THIS_FILE, "[MCA] failed to start prompt %s on call=%d",
-                       path, call_a));
-        }
-    }
+               "[MCA] auto-send (no DTMF) prompt=%s path=%s "
+               "reason=SPONSOR_UNREACHABLE_MCA (one-shot)",
+               cc_prompt_tag_name(prompt_tag), path));
 
-    {
-        int timeout_ms = cc_cfg_b_dtmf_timeout_sec() * 1000;
-        int wav_ms = 0;
-        cc_event_t tev;
+    leg_a_play_prompt_then_hangup(session, prompt_tag,
+                                  PJSIP_SC_TEMPORARILY_UNAVAILABLE);
 
-        if (timeout_ms < 1)
-            timeout_ms = 1;
-        if (mca_pid != PJSUA_INVALID_ID)
-            wav_ms = cc_wav_player_duration_ms(mca_pid);
-
-        if (mca_pid != PJSUA_INVALID_ID && wav_ms > 0 && wav_ms < timeout_ms) {
-            memset(&ev, 0, sizeof(ev));
-            ev.type     = CC_EV_MCA_STOP_PROMPT;
-            ev.session  = session;
-            ev.call_a   = call_a;
-            ev.player_a = mca_pid;
-            snprintf(ev.reason, sizeof(ev.reason), "mca-stop-prompt");
-            if (cc_worker_post_delayed(&ev, wav_ms) != 0) {
-                PJ_LOG(3, (THIS_FILE,
-                           "[MCA] stop-prompt timer not armed — timeout will stop WAV"));
-            }
-        }
-
-        memset(&tev, 0, sizeof(tev));
-        tev.type       = CC_EV_MCA_WAIT;
-        tev.session    = session;
-        tev.call_a     = call_a;
-        tev.prompt_tag = (int)prompt_tag;
-        snprintf(tev.reason, sizeof(tev.reason), "mca-timeout");
-        if (cc_worker_post_delayed(&tev, timeout_ms) != 0) {
-            pjsua_player_id pid = PJSUA_INVALID_ID;
-            CC_SESSION_LOCK(session);
-            session->a_treatment_running = 0;
-            session->mca_waiting = 0;
-            pid = session->player_a;
-            session->player_a = PJSUA_INVALID_ID;
-            CC_SESSION_UNLOCK(session);
-            cc_rtpengine_dtmf_sink_detach(session, 1, "mca-timer-arm-failed");
-            if (pid != PJSUA_INVALID_ID)
-                cc_stop_wav(pid, PJSUA_INVALID_ID);
-            PJ_LOG(1, (THIS_FILE, "[ERROR] MCA timeout timer not armed — hangup A"));
-            cc_session_mark_end(session, "FAILED", "SPONSOR_UNREACHABLE_NoMCA");
-            if (cc_session_call_is_current(session, call_a, 1))
-                cc_safe_hangup(call_a, PJSIP_SC_TEMPORARILY_UNAVAILABLE);
-        }
-    }
+    CC_SESSION_LOCK(session);
+    treatment_armed = session->a_treatment_running;
+    CC_SESSION_UNLOCK(session);
+    if (!treatment_armed)
+        cc_session_mark_end(session, "FAILED", "SPONSOR_UNREACHABLE_MCA");
 }
 
 /* ── A-leg DTMF handler for MCA decision ─────────────────────────────────── */

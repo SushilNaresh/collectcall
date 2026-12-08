@@ -240,6 +240,15 @@ const char *cc_cfg_pani_value(void)
     return value ? value : CC_BLEG_STATIC_PANI;
 }
 
+char cc_cfg_gstn_location_source(void)
+{
+    const char *value = env_nonempty("CC_GSTN_LOCATION_FROM_CONFIG_NETWORK");
+
+    if (value && (value[0] == 'N' || value[0] == 'n') && value[1] == '\0')
+        return 'N';
+    return 'C';
+}
+
 const char *cc_cfg_user_agent(void)
 {
     const char *value = env_nonempty("CC_USER_AGENT");
@@ -501,23 +510,16 @@ int cc_cfg_free_period_ms(void)
     return (int)parsed;
 }
 
-const char *cc_cfg_fundless_prefixes(void)
+static int prefix_in_csv_list(const char *prefix, const char *list)
 {
-    const char *value = env_nonempty("CC_FUNDLESS_PREFIXES");
-    return value ? value : "";
-}
-
-int cc_cfg_is_fundless_prefix(const char *prefix)
-{
-    const char *list = cc_cfg_fundless_prefixes();
     size_t plen;
+    const char *p;
 
-    if (!prefix || prefix[0] == '\0' || list[0] == '\0')
+    if (!prefix || prefix[0] == '\0' || !list || list[0] == '\0')
         return 0;
 
     plen = strlen(prefix);
-
-    const char *p = list;
+    p = list;
     while (*p) {
         const char *comma = strchr(p, ',');
         size_t seg_len = comma ? (size_t)(comma - p) : strlen(p);
@@ -529,8 +531,31 @@ int cc_cfg_is_fundless_prefix(const char *prefix)
         if (*p == ',')
             p++;
     }
-
     return 0;
+}
+
+const char *cc_cfg_fundless_prefixes(void)
+{
+    const char *value = env_nonempty("CC_FUNDLESS_PREFIXES");
+    return value ? value : "";
+}
+
+const char *cc_cfg_negative_prefixes(void)
+{
+    const char *value = env_nonempty("CC_NEGATIVE_PREFIXES");
+    return value ? value : "";
+}
+
+/* CC_FUNDLESS_PREFIXES only — TalkXtra entry (+ low-balance prompt/source). */
+int cc_cfg_is_fundless_prefix(const char *prefix)
+{
+    return prefix_in_csv_list(prefix, cc_cfg_fundless_prefixes());
+}
+
+/* CC_NEGATIVE_PREFIXES only — straight NEGATIVE_BALANCE, never TalkXtra. */
+int cc_cfg_is_negative_prefix(const char *prefix)
+{
+    return prefix_in_csv_list(prefix, cc_cfg_negative_prefixes());
 }
 
 int cc_cfg_validation_timeout_ms(void)
@@ -671,6 +696,129 @@ int cc_cfg_admission_timer_heap_max(void)
     return (int)parsed;
 }
 
+static int parse_int_env(const char *name, int fallback, long min, long max)
+{
+    const char *value = env_nonempty(name);
+    char *end = NULL;
+    long parsed;
+
+    if (!value)
+        return fallback;
+
+    parsed = strtol(value, &end, 10);
+    if (end == value || *end != '\0' || parsed < min || parsed > max)
+        return fallback;
+
+    return (int)parsed;
+}
+
+int cc_cfg_talkxtra_enabled(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_ENABLE");
+
+    return value && (str_eq_ci(value, "1") || str_eq_ci(value, "true") ||
+                     str_eq_ci(value, "yes") || str_eq_ci(value, "on"));
+}
+
+const char *cc_cfg_talkxtra_profile_host(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_PROFILE_HOST");
+    return value ? value : "127.0.0.1";
+}
+
+int cc_cfg_talkxtra_profile_port(void)
+{
+    return parse_port_env("CC_TALKXTRA_PROFILE_PORT", 9094);
+}
+
+int cc_cfg_talkxtra_profile_timeout_ms(void)
+{
+    return parse_int_env("CC_TALKXTRA_PROFILE_TIMEOUT_MS", 2000, 200, 30000);
+}
+
+const char *cc_cfg_talkxtra_profile_strip_prefixes(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_PROFILE_STRIP_PREFIXES");
+    return value ? value : "";
+}
+
+const char *cc_cfg_talkxtra_initiate_host(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_INITIATE_HOST");
+    return value ? value : "127.0.0.1";
+}
+
+int cc_cfg_talkxtra_initiate_port(void)
+{
+    return parse_port_env("CC_TALKXTRA_INITIATE_PORT", 9096);
+}
+
+int cc_cfg_talkxtra_initiate_timeout_ms(void)
+{
+    return parse_int_env("CC_TALKXTRA_INITIATE_TIMEOUT_MS", 3000, 200, 30000);
+}
+
+const char *cc_cfg_talkxtra_end_host(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_END_HOST");
+    return value ? value : "127.0.0.1";
+}
+
+int cc_cfg_talkxtra_end_port(void)
+{
+    return parse_port_env("CC_TALKXTRA_END_PORT", 9098);
+}
+
+int cc_cfg_talkxtra_end_retries(void)
+{
+    return parse_int_env("CC_TALKXTRA_END_RETRIES", 3, 1, 10);
+}
+
+const char *cc_cfg_talkxtra_source(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_SOURCE");
+    return value ? value : "TALKXTRA_LOW_BALANCE";
+}
+
+const char *cc_cfg_talkxtra_api_key(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_API_KEY");
+    return value ? value : "";
+}
+
+const char *cc_cfg_talkxtra_tenant_id(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_TENANT_ID");
+    return value ? value : "";
+}
+
+int cc_cfg_talkxtra_dtmf_wait_ms(void)
+{
+    return parse_int_env("CC_TALKXTRA_DTMF_WAIT_MS", 5000, 1000, 60000);
+}
+
+int cc_cfg_talkxtra_max_attempts(void)
+{
+    return parse_int_env("CC_TALKXTRA_MAX_ATTEMPTS", 2, 1, 5);
+}
+
+const char *cc_cfg_talkxtra_location_id(char digit)
+{
+    const char *value = NULL;
+
+    if (digit == '1')
+        value = env_nonempty("CC_TALKXTRA_LOCATION_ID_1");
+    else if (digit == '2')
+        value = env_nonempty("CC_TALKXTRA_LOCATION_ID_2");
+    return value ? value : "";
+}
+
+const char *cc_cfg_talkxtra_b_prefix(void)
+{
+    const char *value = env_nonempty("CC_TALKXTRA_B_PREFIX");
+    return value ? value : "";
+}
+
 int cc_cfg_log_level(void)
 {
     const char *value = env_nonempty("CC_LOG_LEVEL");
@@ -685,4 +833,29 @@ int cc_cfg_log_level(void)
         return CC_LOG_LEVEL;
 
     return (int)parsed;
+}
+
+const char *cc_cfg_log_dir(void)
+{
+    const char *value = env_nonempty("CC_LOG_DIR");
+    return value ? value : CC_APP_LOG_DIR;
+}
+
+int cc_cfg_sip_method_log(void)
+{
+    const char *value = env_nonempty("CC_SIP_METHOD_LOG");
+
+    /* Default on: compact method+Call-ID at level >=3 for one-grep spines. */
+    if (!value)
+        return 1;
+    if (value[0] == '0' && value[1] == '\0')
+        return 0;
+    if ((value[0] == 'n' || value[0] == 'N') &&
+        (value[1] == 'o' || value[1] == 'O') && value[2] == '\0')
+        return 0;
+    if ((value[0] == 'o' || value[0] == 'O') &&
+        (value[1] == 'f' || value[1] == 'F') &&
+        (value[2] == 'f' || value[2] == 'F') && value[3] == '\0')
+        return 0;
+    return 1;
 }

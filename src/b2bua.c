@@ -20,6 +20,9 @@
 #include "runtime_config.h"
 #include "rtpengine.h"
 #include "worker.h"
+#include "talkxtra.h"
+#include "prompt_mapping.h"
+#include "x_orig_sbc.h"
 
 #include <pjsua-lib/pjsua.h>
 #include <pjsua-lib/pjsua_internal.h>
@@ -977,6 +980,7 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
                     return;
                 }
                 session->call_a = call_id;
+                session->call_a_last = call_id;
                 session->acc_id = acc_id;
                 session->call_start_ts = time(NULL);
                 if (ci.call_id.slen > 0) {
@@ -1073,6 +1077,7 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
             return;
         }
         session->call_a = call_id;
+        session->call_a_last = call_id;
         session->acc_id = acc_id;
         session->call_start_ts = time(NULL);
         if (ci.call_id.slen > 0) {
@@ -1094,6 +1099,7 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
     }
 
     session->call_a = call_id;
+    session->call_a_last = call_id;
     session->acc_id = acc_id;
     strncpy(session->b_number,
             sponsor_normalized,
@@ -1115,7 +1121,12 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
              sizeof(session->matched_prefix),
              "%s",
              collect_number.matched_prefix);
-    session->fundless = cc_cfg_is_fundless_prefix(session->matched_prefix);
+    /* fundless flag drives wait prompt (0.1.wav). NEGATIVE and FUNDLESS both
+     * set it; TalkXtra only for FUNDLESS (not NEGATIVE). Initiate source is
+     * chosen later: NEGATIVE→NEGATIVE_BALANCE, FUNDLESS→LOW_BALANCE. */
+    session->fundless =
+        cc_cfg_is_negative_prefix(session->matched_prefix) ||
+        cc_cfg_is_fundless_prefix(session->matched_prefix);
     snprintf(session->sponsor_msisdn_raw,
              sizeof(session->sponsor_msisdn_raw),
              "%s",
@@ -1138,7 +1149,12 @@ void cc_on_incoming_call(pjsua_acc_id acc_id,
                  "CALL-%ld", (long)session->call_start_ts);
     }
 
-    PJ_LOG(3, (THIS_FILE, "[CALL-START] callId=%s", session->call_id));
+    CC_SLOG(3, session, "[CALL-START]");
+
+    cc_talkxtra_session_init(session);
+    if (session->tx_phase != CC_TX_NONE)
+        PJ_LOG(3, (THIS_FILE,
+                   "[TALKXTRA] low-balance caller — profile check after A CONFIRMED"));
 
     /* Capture operator headers and API identity fields from A's INVITE. */
     if (rdata && rdata->msg_info.msg)
@@ -1424,6 +1440,16 @@ typedef struct {
 } vasync_ctx_t;
 
 /* ── Post-validation logic (shared by sync fallback and async callback) ─── */
+/*
+ * REF-COUNT RULE (core 2026-11-06 instance_6): the session owner ref (count
+ * starts at 1) is released exactly once, by cc_session_maybe_finalize()
+ * ("initial-owner"). Early-exit paths below must NOT release it again. A stray
+ * cc_session_release_reason(..., "b-origination-ineligible") used to drop the
+ * owner ref here and then final cleanup dropped it a second time, stealing the
+ * ref held by the pending WAV_HANGUP_A / ORIGINATE_B timer. The session was then
+ * destroyed while that timer still held a raw pointer; the pool address was
+ * reused by a new call and the stale timer released refs on the wrong session.
+ */
 
 static void cc_on_validation_result(cc_session_t *session,
                                      cc_originate_arg_t *arg,
@@ -1450,7 +1476,6 @@ static void cc_on_validation_result(cc_session_t *session,
             free(arg);
             cc_session_acquire_reason(session, "finalize-guard");
             cc_session_maybe_finalize(session);
-            cc_session_release_reason(session, "b-origination-ineligible");
             cc_session_release_reason(session, "finalize-guard");
             return;
         }
@@ -1513,7 +1538,6 @@ static void cc_on_validation_result(cc_session_t *session,
 
         cc_session_acquire_reason(session, "finalize-guard");
         cc_session_maybe_finalize(session);
-        cc_session_release_reason(session, "b-origination-ineligible");
         cc_session_release_reason(session, "finalize-guard");
         return;
     }
@@ -1583,6 +1607,39 @@ static void cc_on_validation_result(cc_session_t *session,
                        "using sponsorMsisdn", sk_mode_name));
         }
 
+        /* TalkXtra only: CC_TALKXTRA_B_PREFIX + serviceKey + B on Request-URI.
+         * From / PAI stay the caller MSISDN. */
+        {
+            int tx_flow;
+
+            CC_SESSION_LOCK(session);
+            tx_flow = session->tx_flow;
+            CC_SESSION_UNLOCK(session);
+            if (tx_flow) {
+                const char *tx_pfx = cc_cfg_talkxtra_b_prefix();
+
+                if (tx_pfx[0] != '\0') {
+                    char with_pfx[128];
+                    int n = snprintf(with_pfx, sizeof(with_pfx), "%s%s",
+                                     tx_pfx, arg->b_dial_number);
+
+                    if (n < 0 || (size_t)n >= sizeof(with_pfx)) {
+                        PJ_LOG(1, (THIS_FILE,
+                                   "[TALKXTRA] B prefix+user too long; "
+                                   "keeping request_user=%s",
+                                   arg->b_dial_number));
+                    } else {
+                        snprintf(arg->b_dial_number,
+                                 sizeof(arg->b_dial_number),
+                                 "%s", with_pfx);
+                        PJ_LOG(3, (THIS_FILE,
+                                   "[TALKXTRA] B prefix=%s request_user=%s",
+                                   tx_pfx, arg->b_dial_number));
+                    }
+                }
+            }
+        }
+
         CC_SESSION_LOCK(session);
         snprintf(session->service_key,    sizeof(session->service_key),
                  "%s", service_key);
@@ -1615,7 +1672,6 @@ static void cc_on_validation_result(cc_session_t *session,
         free(arg);
         cc_session_acquire_reason(session, "finalize-guard");
         cc_session_maybe_finalize(session);
-        cc_session_release_reason(session, "b-origination-ineligible");
         cc_session_release_reason(session, "finalize-guard");
         return;
     }
@@ -1631,7 +1687,6 @@ static void cc_on_validation_result(cc_session_t *session,
         free(arg);
         cc_session_acquire_reason(session, "finalize-guard");
         cc_session_maybe_finalize(session);
-        cc_session_release_reason(session, "b-origination-ineligible");
         cc_session_release_reason(session, "finalize-guard");
         return;
     }
@@ -1675,7 +1730,6 @@ static void cc_on_validation_result(cc_session_t *session,
                 cc_safe_hangup(call_a, PJSIP_SC_SERVICE_UNAVAILABLE);
             cc_session_acquire_reason(session, "finalize-guard");
             cc_session_maybe_finalize(session);
-            cc_session_release_reason(session, "b-origination-ineligible");
             cc_session_release_reason(session, "finalize-guard");
         }
     }
@@ -1690,6 +1744,39 @@ static void vasync_validation_cb(void *cb_arg, cc_validation_result_t *result)
     free(ctx);
 }
 
+/* TalkXtra initiate reply: SUCCESS reuses the eligible B-origination path. */
+static void tx_initiate_cb(void *cb_arg, cc_tx_result_t *r)
+{
+    vasync_ctx_t *ctx = (vasync_ctx_t *)cb_arg;
+    cc_session_t *session = ctx->session;
+    int alive;
+
+    CC_SESSION_LOCK(session);
+    alive = !session->torn_down && session->call_a != PJSUA_INVALID_ID &&
+            session->tx_phase == CC_TX_INITIATE;
+    CC_SESSION_UNLOCK(session);
+
+    if (!alive) {
+        PJ_LOG(3, (THIS_FILE, "[TALKXTRA] initiate reply ignored — call gone"));
+        free(ctx->arg);
+    } else if (r->ok) {
+        cc_validation_result_t vr;
+
+        cc_talkxtra_on_initiate_ok(session, r);
+        memset(&vr, 0, sizeof(vr));
+        vr.status = CC_VALIDATION_ALLOW;
+        snprintf(vr.reason, sizeof(vr.reason), "ALLOWED");
+        snprintf(vr.service_key, sizeof(vr.service_key), "%s", r->service_key);
+        cc_on_validation_result(session, ctx->arg, ctx->original_b, &vr);
+    } else {
+        free(ctx->arg);
+        cc_talkxtra_on_initiate_failed(session, r);
+    }
+
+    cc_session_release_reason(session, "b-origination-validation");
+    free(ctx);
+}
+
 /* ── Start B leg after A-leg ACK/CONFIRMED ───────────────────────────────── */
 
 pjsua_call_id cc_start_b_leg_after_a_confirmed(cc_session_t *session)
@@ -1698,6 +1785,10 @@ pjsua_call_id cc_start_b_leg_after_a_confirmed(cc_session_t *session)
     char original_b[64];
 
     if (!session)
+        return PJSUA_INVALID_ID;
+
+    /* TalkXtra profile / menu own the call until a digit picks a bundle. */
+    if (cc_talkxtra_start_profile(session))
         return PJSUA_INVALID_ID;
 
     CC_SESSION_LOCK(session);
@@ -1751,6 +1842,8 @@ pjsua_call_id cc_start_b_leg_after_a_confirmed(cc_session_t *session)
         const char *initiate_source;
         vasync_ctx_t *ctx;
         time_t now = time(NULL);
+        int tx_initiate;
+        int send_rc;
 
         if (cc_format_nigeria_time(now, time_str, sizeof(time_str)) != PJ_SUCCESS)
             time_str[0] = '\0';
@@ -1758,8 +1851,16 @@ pjsua_call_id cc_start_b_leg_after_a_confirmed(cc_session_t *session)
         CC_SESSION_LOCK(session);
         snprintf(call_id,       sizeof(call_id),       "%s", session->call_id);
         snprintf(caller_msisdn, sizeof(caller_msisdn), "%s", session->caller_msisdn);
-        initiate_source = session->fundless ? CC_INITIATE_SOURCE_FUNDLESS
-                                            : CC_INITIATE_SOURCE_NORMAL;
+        /* Prefer NEGATIVE over FUNDLESS if both lists somehow match. */
+        if (cc_cfg_is_negative_prefix(session->matched_prefix))
+            initiate_source = CC_INITIATE_SOURCE_NEGATIVE;
+        else if (cc_cfg_is_fundless_prefix(session->matched_prefix))
+            initiate_source = CC_INITIATE_SOURCE_FUNDLESS;
+        else
+            initiate_source = CC_INITIATE_SOURCE_NORMAL;
+        tx_initiate = session->tx_phase == CC_TX_INITIATE;
+        if (tx_initiate)
+            initiate_source = cc_cfg_talkxtra_source();
         CC_SESSION_UNLOCK(session);
 
         PJ_LOG(3, (THIS_FILE, "[API-TIME] timestamp=%s", time_str));
@@ -1783,7 +1884,6 @@ pjsua_call_id cc_start_b_leg_after_a_confirmed(cc_session_t *session)
                 cc_safe_hangup(call_a, PJSIP_SC_SERVICE_UNAVAILABLE);
             cc_session_acquire_reason(session, "finalize-guard");
             cc_session_maybe_finalize(session);
-            cc_session_release_reason(session, "b-origination-ineligible");
             cc_session_release_reason(session, "finalize-guard");
             return PJSUA_INVALID_ID;
         }
@@ -1797,18 +1897,31 @@ pjsua_call_id cc_start_b_leg_after_a_confirmed(cc_session_t *session)
             free(arg);
             cc_session_acquire_reason(session, "finalize-guard");
             cc_session_maybe_finalize(session);
-            cc_session_release_reason(session, "b-origination-ineligible");
             cc_session_release_reason(session, "finalize-guard");
             return PJSUA_INVALID_ID;
         }
 
-        if (cc_udp_validate_async(caller_msisdn, original_b, call_id,
-                                   initiate_source, time_str,
-                                   vasync_validation_cb, ctx) != 0)
+        if (tx_initiate)
+            send_rc = cc_talkxtra_initiate_async(session, original_b,
+                                                 tx_initiate_cb, ctx);
+        else
+            send_rc = cc_udp_validate_async(caller_msisdn, original_b, call_id,
+                                            initiate_source, time_str,
+                                            vasync_validation_cb, ctx);
+        if (send_rc != 0)
         {
-            PJ_LOG(1, (THIS_FILE, "[ERROR] cc_udp_validate_async failed"));
+            PJ_LOG(1, (THIS_FILE, "[ERROR] %s initiate send failed",
+                       tx_initiate ? "TalkXtra" : "cc_udp_validate_async"));
             cc_session_release_reason(session, "b-origination-validation");
             free(ctx);
+            if (tx_initiate) {
+                cc_tx_result_t r;
+                memset(&r, 0, sizeof(r));
+                snprintf(r.status, sizeof(r.status), "SEND_FAILED");
+                free(arg);
+                cc_talkxtra_on_initiate_failed(session, &r);
+                return PJSUA_INVALID_ID;
+            }
             CC_SESSION_LOCK(session);
             session->torn_down = 1;
             pjsua_call_id call_a = session->call_a;
@@ -1819,7 +1932,6 @@ pjsua_call_id cc_start_b_leg_after_a_confirmed(cc_session_t *session)
                 cc_safe_hangup(call_a, PJSIP_SC_SERVICE_UNAVAILABLE);
             cc_session_acquire_reason(session, "finalize-guard");
             cc_session_maybe_finalize(session);
-            cc_session_release_reason(session, "b-origination-ineligible");
             cc_session_release_reason(session, "finalize-guard");
             return PJSUA_INVALID_ID;
         }
@@ -1828,6 +1940,58 @@ pjsua_call_id cc_start_b_leg_after_a_confirmed(cc_session_t *session)
 }
 
 /* ── Originate B leg ─────────────────────────────────────────────────────────────── */
+
+/*
+ * TalkXtra gstn-location: 3GPP TS 24.229 / TS 29.163 hex form of the
+ * ITU-T Q.763 Location Number. Nature of address is international,
+ * numbering plan is E.164, screening is network provided.
+ * Even length starts 04; odd length starts 84 and the last high nibble
+ * is filler 0. 23499999922409 encodes as 049332949999294290.
+ * Returns the hex length, or -1 when the value is not all digits.
+ */
+static int cc_encode_q763_gstn_location(const char *src,
+                                        char *out,
+                                        size_t out_len)
+{
+    const char *p = src;
+    char digs[40];
+    size_t n = 0;
+    size_t i;
+    size_t pos = 0;
+    int odd;
+
+    if (!src || !out || out_len == 0)
+        return -1;
+    out[0] = '\0';
+    if (*p == '+')
+        p++;
+    if (*p == '\0')
+        return -1;
+    for (; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9')
+            return -1;
+        if (n + 1 >= sizeof(digs))
+            return -1;
+        digs[n++] = *p;
+    }
+    odd = (int)(n & 1u);
+    if (out_len < 4 + ((n + 1) / 2) * 2 + 1)
+        return -1;
+
+    out[pos++] = odd ? '8' : '0';
+    out[pos++] = '4';
+    out[pos++] = '9';
+    out[pos++] = '3';
+    for (i = 0; i < n; i += 2) {
+        char lo = digs[i];
+        char hi = (i + 1 < n) ? digs[i + 1] : '0';
+
+        out[pos++] = hi;
+        out[pos++] = lo;
+    }
+    out[pos] = '\0';
+    return (int)pos;
+}
 
 void *cc_originate_b_thread(void *arg_ptr)
 {
@@ -1933,10 +2097,12 @@ void *cc_originate_b_thread(void *arg_ptr)
     {
         pjsua_call_id call_a;
         pjsua_player_id old_player;
+        int tx_flow;
         CC_SESSION_LOCK(session);
         call_a = session->call_a;
         old_player = session->player_a;
         session->player_a = PJSUA_INVALID_ID;
+        tx_flow = session->tx_flow;
         CC_SESSION_UNLOCK(session);
 
         if (old_player != PJSUA_INVALID_ID) {
@@ -1946,7 +2112,10 @@ void *cc_originate_b_thread(void *arg_ptr)
             cc_stop_wav(old_player, PJSUA_INVALID_ID);
         }
 
-        if (call_a != PJSUA_INVALID_ID) {
+        if (call_a != PJSUA_INVALID_ID && tx_flow) {
+            /* TX_HOLD once, then dial tone. Collect stays on looped MOH. */
+            cc_talkxtra_play_connecting(session, call_a);
+        } else if (call_a != PJSUA_INVALID_ID) {
             const char *moh_path = cc_prompt_get_path(CC_PROMPT_MOH);
             pjsua_player_id moh_pid = cc_start_wav(call_a, moh_path, PJ_TRUE);
             if (moh_pid != PJSUA_INVALID_ID) {
@@ -1973,6 +2142,30 @@ void *cc_originate_b_thread(void *arg_ptr)
         skip_moh_store:;
     }
 
+    /* TalkXtra only: Request-URI matches the continuity INVITE
+     * (sip:user@sbc:port;transport=udp;user=phone). Collect stays
+     * sip:user@sbc:port;user=phone. */
+    {
+        int tx_ruri = 0;
+
+        CC_SESSION_LOCK(session);
+        tx_ruri = session->tx_flow;
+        CC_SESSION_UNLOCK(session);
+        if (tx_ruri) {
+            char tx_uri[sizeof(b_uri)];
+            int len = snprintf(tx_uri, sizeof(tx_uri),
+                               "sip:%s@%s:%d;transport=udp;user=phone",
+                               request_user,
+                               cc_cfg_sbc_host(),
+                               cc_cfg_sbc_port());
+            if (len > 0 && (size_t)len < sizeof(tx_uri))
+                snprintf(b_uri, sizeof(b_uri), "%s", tx_uri);
+            else
+                PJ_LOG(1, (THIS_FILE,
+                           "[ERROR] TalkXtra B Request-URI exceeds buffer"));
+        }
+    }
+
     PJ_LOG(3, (THIS_FILE, "Originating B leg to %s", b_uri));
     PJ_LOG(3, (THIS_FILE,
                "[CALL-SLOTS] before B-leg originate active_calls=%u pjsua_max_calls=%d",
@@ -1993,18 +2186,38 @@ void *cc_originate_b_thread(void *arg_ptr)
 
     pjsua_msg_data_init(&msg_data);
 
+    int tx_flow = 0;
+    char tx_a_pani[512];
+    char tx_location[64];
+    const char *pani_src = "none";
+    const char *pani_sent = "";
+
+    CC_SESSION_LOCK(session);
+    tx_flow = session->tx_flow;
+    snprintf(tx_a_pani, sizeof(tx_a_pani), "%s", session->a_pani);
+    snprintf(tx_location, sizeof(tx_location), "%s", session->tx_location_id);
+    CC_SESSION_UNLOCK(session);
+    tx_a_pani[sizeof(tx_a_pani) - 1] = '\0';
+    tx_location[sizeof(tx_location) - 1] = '\0';
+
     /*
      * local_uri is PJSUA's supported per-call From override for the initial
      * INVITE. Do not add From as a generic header, which would duplicate it.
      */
 #if CC_BLEG_FROM_USE_FINAL_DIAL_NUMBER
     msg_data.local_uri = pj_str(b_from_uri);
+    /* TalkXtra only: Contact user is the caller, same URI as From.
+     * Collect calls keep the account Contact (CC_USER_AGENT). */
+    if (tx_flow)
+        msg_data.contact_uri = pj_str(b_from_uri);
 #endif
 
-    PJ_LOG(3, (THIS_FILE, "[B-LEG] request_uri=%s", b_uri));
-    PJ_LOG(3, (THIS_FILE, "[B-LEG-HDR] request_uri=%s", b_uri));
+    CC_SLOG(3, session, "[B-LEG] request_uri=%s", b_uri);
+    CC_SLOG(3, session, "[B-LEG-HDR] request_uri=%s", b_uri);
 #if CC_BLEG_FROM_USE_FINAL_DIAL_NUMBER
     PJ_LOG(3, (THIS_FILE, "[B-LEG-HDR] from_uri=%s", b_from_uri));
+    if (tx_flow)
+        PJ_LOG(3, (THIS_FILE, "[TALKXTRA] B Contact=%s", b_from_uri));
 #else
     PJ_LOG(3, (THIS_FILE, "[B-LEG-HDR] from_uri=account-default"));
 #endif
@@ -2052,40 +2265,97 @@ void *cc_originate_b_thread(void *arg_ptr)
 
 #if CC_BLEG_STATIC_PANI_ENABLE
         {
-            const char *pani_value = cc_cfg_pani_value();
+            const char *pani_value = NULL;
+            char tx_cfg_pani[192];
+
+            tx_cfg_pani[0] = '\0';
+            if (tx_flow && tx_location[0] != '\0') {
+                char encoded[80];
+                int elen = cc_encode_q763_gstn_location(tx_location,
+                                                        encoded,
+                                                        sizeof(encoded));
+                int n = -1;
+
+                if (elen > 0)
+                    n = snprintf(tx_cfg_pani, sizeof(tx_cfg_pani),
+                                 "GSTN;gstn-location=\"%s\";network-provided",
+                                 encoded);
+                if (n < 0 || (size_t)n >= sizeof(tx_cfg_pani)) {
+                    tx_cfg_pani[0] = '\0';
+                    PJ_LOG(1, (THIS_FILE,
+                               "[TALKXTRA] gstn-location encode failed raw=%s",
+                               tx_location));
+                }
+            }
+
+            /* TalkXtra only. C / unset / anything but N: Q.763-encoded
+             * subscriptionIdLocation (API, else LOCATION_ID_1/2).
+             * N: A-leg PANI, or that same encoded location when A sent none.
+             * Collect always uses CC_PANI_VALUE. X-Subscription-Id-Location
+             * is not sent. */
+            if (tx_flow &&
+                cc_cfg_gstn_location_source() == 'N' &&
+                tx_a_pani[0] != '\0') {
+                pani_value = tx_a_pani;
+                pani_src = "network";
+            } else if (tx_flow && tx_cfg_pani[0] != '\0') {
+                pani_value = tx_cfg_pani;
+                pani_src = "config";
+            } else if (tx_flow) {
+                pani_src = "config";
+                PJ_LOG(1, (THIS_FILE,
+                           "[TALKXTRA] gstn-location empty; no PANI on B INVITE"));
+            } else {
+                pani_value = cc_cfg_pani_value();
+                pani_src = "static";
+            }
 
             if (pani_value && pani_value[0] != '\0') {
                 pani_static = cc_add_msg_header(hdr_pool,
                                                 &msg_data,
                                                 "P-Access-Network-Info",
                                                 pani_value);
+                if (pani_static)
+                    pani_sent = pani_value;
+                else
+                    PJ_LOG(1, (THIS_FILE,
+                               "[ERROR] B-leg PANI add failed"));
             }
         }
         PJ_LOG(3, (THIS_FILE,
-                   "[B-LEG-HDR] static PANI added=%s",
-                   pani_static ? "yes" : "no"));
-        if (!pani_static) {
-            PJ_LOG(1, (THIS_FILE,
-                       "[ERROR] B-leg static PANI add failed"));
-        }
+                   "[B-LEG-HDR] PANI src=%s added=%s",
+                   pani_src, pani_static ? "yes" : "no"));
 #endif
 
         /* P-Early-Media: Supported — required by IMS/SBC for early media */
         cc_add_msg_header(hdr_pool, &msg_data, "P-Early-Media", "Supported");
 
-        /* Build PAI from caller MSISDN + local host (no '+' prefix per network spec) */
+        /* PAI: collect strips '+' and keeps ;user=phone with no port.
+         * TalkXtra keeps '+' and uses <sip:+caller@local-host:port>
+         * (sending node, no user=phone), matching the continuity INVITE. */
         {
             char pai_buf[256];
             const char *caller = session->caller_msisdn;
             int pai_len;
 
-            /* Strip leading '+' if present — PAI uses bare digits */
-            if (caller[0] == '+')
-                caller++;
-
-            pai_len = snprintf(pai_buf, sizeof(pai_buf),
-                               "<sip:%s@%s;user=phone>",
-                               caller, cc_cfg_local_host());
+            if (tx_flow) {
+                if (caller[0] == '+')
+                    pai_len = snprintf(pai_buf, sizeof(pai_buf),
+                                       "<sip:%s@%s:%d>",
+                                       caller, cc_cfg_local_host(),
+                                       cc_cfg_local_sip_port());
+                else
+                    pai_len = snprintf(pai_buf, sizeof(pai_buf),
+                                       "<sip:+%s@%s:%d>",
+                                       caller, cc_cfg_local_host(),
+                                       cc_cfg_local_sip_port());
+            } else {
+                if (caller[0] == '+')
+                    caller++;
+                pai_len = snprintf(pai_buf, sizeof(pai_buf),
+                                   "<sip:%s@%s;user=phone>",
+                                   caller, cc_cfg_local_host());
+            }
 
             if (pai_len > 0 && (size_t)pai_len < sizeof(pai_buf)) {
                 pai_copied = cc_add_msg_header(hdr_pool,
@@ -2112,14 +2382,13 @@ void *cc_originate_b_thread(void *arg_ptr)
 #if CC_BLEG_REPLACE_COPIED_PANI
     PJ_LOG(3, (THIS_FILE,
                "[B-LEG-HDR] PANI mode=%s value=%s",
-               pani_static ? "static" : "none",
-               pani_static ? cc_cfg_pani_value() : ""));
+               pani_static ? pani_src : "none",
+               pani_sent));
 #else
     PJ_LOG(3, (THIS_FILE,
                "[B-LEG-HDR] PANI mode=%s value=%s",
-               (pani_static && pani_copied) ? "static+copy" :
-               (pani_static ? "static" : (pani_copied ? "copy" : "none")),
-               pani_static ? cc_cfg_pani_value() : ""));
+               pani_static ? pani_src : (pani_copied ? "copy" : "none"),
+               pani_sent));
 #endif
 #else
     PJ_LOG(3, (THIS_FILE,
@@ -2130,8 +2399,8 @@ void *cc_originate_b_thread(void *arg_ptr)
                "[HEADERS] pcv copied=%s pai copied=%s pani mode=%s value=%s",
                pcv_copied ? "yes" : "no",
                pai_copied ? "yes" : "no",
-               pani_static ? "static" : (pani_copied ? "copy" : "none"),
-               pani_static ? cc_cfg_pani_value() : ""));
+               pani_static ? pani_src : (pani_copied ? "copy" : "none"),
+               pani_sent));
 
     /* Supported: 100rel — advertise support without requiring it */
     if (hdr_pool) {
@@ -2240,6 +2509,9 @@ void *cc_originate_b_thread(void *arg_ptr)
             stale_b = 1;
         } else {
             session->call_b = call_b;
+            session->call_b_last = call_b;
+            if (session->b_originate_ts == 0)
+                session->b_originate_ts = time(NULL);
         }
         session->b_origination_pending = 0;
         CC_SESSION_UNLOCK(session);
@@ -2259,10 +2531,30 @@ void *cc_originate_b_thread(void *arg_ptr)
     /* make_call() received session as user_data; reinforce the association. */
     pjsua_call_set_user_data(call_b, session);
 
+    /* Map B wire Call-ID → X-Orig-SBC for mid-dialog TX without dlg. */
+    {
+        const char *xos = session->x_orig_sbc[0]
+                              ? session->x_orig_sbc
+                              : cc_captured_header_value(session, "X-Orig-SBC");
+        pjsua_call_info bci;
+        if (xos && xos[0] &&
+            pjsua_call_get_info(call_b, &bci) == PJ_SUCCESS &&
+            bci.call_id.slen > 0)
+        {
+            char b_cid[256];
+            pj_size_t n = (pj_size_t)bci.call_id.slen;
+            if (n >= sizeof(b_cid))
+                n = sizeof(b_cid) - 1;
+            memcpy(b_cid, bci.call_id.ptr, n);
+            b_cid[n] = '\0';
+            cc_x_orig_sbc_remember(b_cid, xos, session);
+        }
+    }
+
     /* Start ring timeout watchdog */
     leg_b_start_ring_timer(session);
 
-    PJ_LOG(3, (THIS_FILE, "B leg call_id=%d started", call_b));
+    CC_SLOG(3, session, "[B-LEG] started");
     return NULL;
 }
 
@@ -2284,10 +2576,16 @@ static int cc_resolve_leg(cc_session_t *session, pjsua_call_id call_id)
                call_id != session->call_a)
     {
         session->call_b = call_id;
+        session->call_b_last = call_id;
+        if (session->b_originate_ts == 0)
+            session->b_originate_ts = time(NULL);
         leg = 2;
-        PJ_LOG(3, (THIS_FILE,
-                   "[SESSION] early B-leg associated call=%d session=%p",
-                   call_id, session));
+        /* Log after unlock — avoid holding session lock across PJ_LOG I/O. */
+        CC_SESSION_UNLOCK(session);
+        CC_SLOG(3, session,
+                "[SESSION] early B-leg associated call=%d session=%p",
+                call_id, session);
+        return leg;
     }
     CC_SESSION_UNLOCK(session);
 
@@ -2336,6 +2634,8 @@ static void cc_dispatch_dtmf(pjsua_call_id call_id,
         leg_b_on_dtmf(call_id, digit, session);
     } else if (leg == 1) {
         int mca_waiting = 0;
+        if (cc_talkxtra_on_a_dtmf(session, call_id, digit))
+            return;
         CC_SESSION_LOCK(session);
         mca_waiting = session->mca_waiting;
         CC_SESSION_UNLOCK(session);

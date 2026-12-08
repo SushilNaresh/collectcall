@@ -1,5 +1,6 @@
 #include "app_logger.h"
 #include "config.h"
+#include "runtime_config.h"
 
 #include <pj/log.h>
 
@@ -10,8 +11,15 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* Kept without PJ_LOG_HAS_TIME — writer prepends calendar date+time so a
+ * pj_log_set_decor(0) race in pjsua log_call_dump cannot blank timestamps. */
+#define CC_LOG_DECOR_BASE (PJ_LOG_HAS_SENDER | PJ_LOG_HAS_NEWLINE | \
+                           PJ_LOG_HAS_SPACE | PJ_LOG_HAS_THREAD_SWC | \
+                           PJ_LOG_HAS_INDENT)
 
 #define CC_LOG_PATH_MAX 1024
 
@@ -118,12 +126,57 @@ static int open_new_log_file(void)
     g_log_file = file;
     g_log_bytes_written = 0;
     snprintf(g_log_path, sizeof(g_log_path), "%s", new_path);
+
+    /* Banner so rotated files still show calendar start even before first PJ line. */
+    {
+        char banner[320];
+        int n = snprintf(banner, sizeof(banner),
+                         "---------- log open %04d-%02d-%02d %02d:%02d:%02d "
+                         "pid=%ld path=%s ----------\n",
+                         local_tm.tm_year + 1900, local_tm.tm_mon + 1,
+                         local_tm.tm_mday, local_tm.tm_hour, local_tm.tm_min,
+                         local_tm.tm_sec, (long)getpid(), new_path);
+        if (n > 0 && (size_t)n < sizeof(banner))
+            g_log_bytes_written += (long long)fwrite(banner, 1, (size_t)n,
+                                                     g_log_file);
+    }
     return 0;
+}
+
+/* Format "YYYY-MM-DD HH:MM:SS.mmm " into out; returns length or 0 on failure. */
+static int format_log_timestamp(char *out, size_t out_len)
+{
+    struct timeval tv;
+    struct tm local_tm;
+    time_t sec;
+    int n;
+
+    if (gettimeofday(&tv, NULL) != 0)
+        return 0;
+    sec = tv.tv_sec;
+    if (localtime_r(&sec, &local_tm) == NULL)
+        return 0;
+    n = snprintf(out, out_len, "%04d-%02d-%02d %02d:%02d:%02d.%03ld ",
+                 local_tm.tm_year + 1900, local_tm.tm_mon + 1, local_tm.tm_mday,
+                 local_tm.tm_hour, local_tm.tm_min, local_tm.tm_sec,
+                 (long)(tv.tv_usec / 1000));
+    if (n < 0 || (size_t)n >= out_len)
+        return 0;
+    return n;
+}
+
+static void heal_pj_log_decor(void)
+{
+    unsigned d = pj_log_get_decor();
+    /* log_call_dump races can leave decor at 0; restore sender/newline flags.
+     * TIME stays off — we prepend date+time ourselves. */
+    if ((d & PJ_LOG_HAS_SENDER) == 0)
+        pj_log_set_decor(CC_LOG_DECOR_BASE);
 }
 
 static int set_effective_directory(void)
 {
-    const char *configured = CC_APP_LOG_DIR;
+    const char *configured = cc_cfg_log_dir();
     size_t len;
 
     if (!configured || configured[0] == '\0')
@@ -175,28 +228,52 @@ int cc_app_logger_init(void)
 
 void cc_app_logger_writer(int level, const char *data, int len)
 {
+    char ts[40];
+    int ts_len;
+    int needs_nl;
+
     (void)level;
 
     if (!data || len <= 0)
         return;
 
-    int needs_nl = (data[len - 1] != '\n');
+    needs_nl = (data[len - 1] != '\n');
+    heal_pj_log_decor();
+    ts_len = format_log_timestamp(ts, sizeof(ts));
 
-    /* Single fwrite + optional newline under one lock acquisition.
-     * At 150 CPS with ~5000 log lines/sec this mutex is the primary
-     * contention point — keep the critical section as short as possible. */
+    /* Single lock: rotate check + timestamp + payload (+ newline). */
     pthread_mutex_lock(&g_log_lock);
 
 #if CC_APP_LOG_ENABLE
     if (g_log_file) {
 #if CC_APP_LOG_MAX_SIZE_MB > 0
         long long max_bytes = (long long)(CC_APP_LOG_MAX_SIZE_MB) * 1024 * 1024;
-        if (g_log_bytes_written + len + 1 > max_bytes)
+        long long need = (long long)len + (ts_len > 0 ? ts_len : 0) +
+                         (needs_nl ? 1 : 0);
+        if (g_log_bytes_written + need > max_bytes)
             open_new_log_file();
 #endif
-        if (needs_nl) {
-            /* Write data + newline in one syscall via a local buffer.
-             * Avoids two fwrite calls (two syscalls) under the lock. */
+        if (ts_len > 0) {
+            char buf[4096];
+            size_t total = (size_t)ts_len + (size_t)len + (needs_nl ? 1u : 0u);
+            if (total < sizeof(buf)) {
+                memcpy(buf, ts, (size_t)ts_len);
+                memcpy(buf + ts_len, data, (size_t)len);
+                if (needs_nl)
+                    buf[ts_len + len] = '\n';
+                g_log_bytes_written += (long long)fwrite(buf, 1, total,
+                                                         g_log_file);
+            } else {
+                g_log_bytes_written += (long long)fwrite(ts, 1, (size_t)ts_len,
+                                                         g_log_file);
+                g_log_bytes_written += (long long)fwrite(data, 1, (size_t)len,
+                                                         g_log_file);
+                if (needs_nl) {
+                    fputc('\n', g_log_file);
+                    g_log_bytes_written++;
+                }
+            }
+        } else if (needs_nl) {
             char buf[4096];
             if ((size_t)len + 1 < sizeof(buf)) {
                 memcpy(buf, data, (size_t)len);
@@ -220,6 +297,8 @@ void cc_app_logger_writer(int level, const char *data, int len)
 #endif
 
 #if CC_APP_LOG_TO_CONSOLE
+    if (ts_len > 0)
+        fwrite(ts, 1, (size_t)ts_len, stdout);
     fwrite(data, 1, (size_t)len, stdout);
     if (needs_nl) fputc('\n', stdout);
 #if CC_APP_LOG_FLUSH_ALWAYS

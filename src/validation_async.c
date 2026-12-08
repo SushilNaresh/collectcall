@@ -137,24 +137,54 @@ static int json_escape(const char *src, char *dst, size_t dst_len)
     return 0;
 }
 
+/* Unescape JSON string values. Call-IDs may contain '"' (e.g. isbc"vdQ…);
+ * responses send isbc\"vdQ… — a naive scan stopping at the first '"' yields
+ * callId='isbc\' and hash match fails → false ELIGIBILITY_TIMEOUT. */
 static int extract_json_string(const char *json, const char *key,
                                 char *value, size_t vlen)
 {
     char pat[128];
     const char *p;
     size_t used = 0;
+
+    if (!json || !key || !value || vlen == 0)
+        return 0;
+    value[0] = '\0';
+
     snprintf(pat, sizeof(pat), "\"%s\"", key);
     p = strstr(json, pat);
     if (!p) return 0;
     p += strlen(pat);
-    while (*p == ' ' || *p == '\t') p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     if (*p++ != ':') return 0;
-    while (*p == ' ' || *p == '\t') p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     if (*p++ != '"') return 0;
+
     while (*p && *p != '"') {
-        if (used + 1 >= vlen) return 0;
-        value[used++] = *p++;
+        char c = *p++;
+
+        if (c == '\\') {
+            c = *p++;
+            if (c == '\0')
+                return 0;
+            switch (c) {
+            case '"': case '\\': case '/': break;
+            case 'b': c = '\b'; break;
+            case 'f': c = '\f'; break;
+            case 'n': c = '\n'; break;
+            case 'r': c = '\r'; break;
+            case 't': c = '\t'; break;
+            default:
+                return 0;
+            }
+        }
+
+        if (used + 1 >= vlen)
+            return 0;
+        value[used++] = c;
     }
+    if (*p != '"')
+        return 0;
     value[used] = '\0';
     return 1;
 }
@@ -176,7 +206,24 @@ static int extract_json_array_first(const char *json, const char *key,
     while (*p == ' ' || *p == '\t') p++;
     if (*p == '"') {
         p++;
-        while (*p && *p != '"') { if (used+1>=vlen) return 0; value[used++]=*p++; }
+        while (*p && *p != '"') {
+            char c = *p++;
+            if (c == '\\') {
+                c = *p++;
+                if (c == '\0') return 0;
+                switch (c) {
+                case '"': case '\\': case '/': break;
+                case 'b': c = '\b'; break;
+                case 'f': c = '\f'; break;
+                case 'n': c = '\n'; break;
+                case 'r': c = '\r'; break;
+                case 't': c = '\t'; break;
+                default: return 0;
+                }
+            }
+            if (used + 1 >= vlen) return 0;
+            value[used++] = c;
+        }
         if (*p != '"') return 0;
     } else {
         while (*p >= '0' && *p <= '9') { if (used+1>=vlen) return 0; value[used++]=*p++; }

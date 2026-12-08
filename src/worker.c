@@ -19,6 +19,7 @@
 #include "runtime_config.h"
 #include "rtpengine.h"
 #include "validation_async.h"
+#include "talkxtra.h"
 
 #include <pjsua-lib/pjsua.h>
 #include <pj/log.h>
@@ -88,11 +89,20 @@ static void ring_init(void)
                   &g_answer_wake_mutex, &g_answer_wake_cond);
 }
 
-/* Returns 0 on success, -1 if queue full */
+/*
+ * Bound CAS busy-retries. Vyukov MPMC treats dif>0 as "retry", but a stuck
+ * seq/head (producer sees seq==head+N with N>0 forever) used to burn 100% CPU
+ * in ring_push — seen 2026-11-11 inst1: LWP in ring_push + pjsua_* also in
+ * cc_worker_post→ring_push ≈ 200% with live≈0 and main loop idle.
+ */
+enum { CC_RING_SPIN_MAX = 100000 };
+
+/* Returns 0 on success, -1 if queue full (or spin abort) */
 static int ring_push(cc_ring_t *r, const cc_event_t *ev)
 {
     unsigned head, seq;
     cc_ring_slot_t *slot;
+    unsigned spins = 0;
 
     for (;;) {
         head = atomic_load_explicit(&r->head, memory_order_relaxed);
@@ -115,15 +125,26 @@ static int ring_push(cc_ring_t *r, const cc_event_t *ev)
         } else if ((int)(seq - head) < 0) {
             return -1; /* queue full */
         }
-        /* another producer won the CAS — retry */
+        /* another producer won the CAS — retry, but never forever */
+        if (++spins >= CC_RING_SPIN_MAX) {
+            PJ_LOG(1, (THIS_FILE,
+                       "[WORKER] ring_push spin abort head=%u seq=%u "
+                       "(treat as full)",
+                       head, seq));
+            return -1;
+        }
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause");
+#endif
     }
 }
 
-/* Returns 1 if an event was popped, 0 if queue empty */
+/* Returns 1 if an event was popped, 0 if queue empty (or spin abort) */
 static int ring_pop(cc_ring_t *r, cc_event_t *ev)
 {
     unsigned tail, seq;
     cc_ring_slot_t *slot;
+    unsigned spins = 0;
 
     for (;;) {
         tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
@@ -144,7 +165,16 @@ static int ring_pop(cc_ring_t *r, cc_event_t *ev)
         } else if (seq == tail) {
             return 0; /* queue empty */
         }
-        /* another consumer won the CAS — retry */
+        if (++spins >= CC_RING_SPIN_MAX) {
+            PJ_LOG(1, (THIS_FILE,
+                       "[WORKER] ring_pop spin abort tail=%u seq=%u "
+                       "(treat as empty)",
+                       tail, seq));
+            return 0;
+        }
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause");
+#endif
     }
 }
 
@@ -227,6 +257,8 @@ typedef struct {
 } cc_timer_entry_t;
 
 static cc_timer_entry_t  g_timer_heap[CC_TIMER_HEAP_MAX];
+static _Atomic unsigned long g_timer_post_drops = 0;
+static _Atomic unsigned long g_wq_drops = 0;
 static int               g_timer_count = 0;
 static pthread_mutex_t   g_timer_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t    g_timer_cond  = PTHREAD_COND_INITIALIZER;
@@ -327,11 +359,13 @@ static void *timer_thread_fn(void *arg)
                 session_owns_slot = (s->call_a == ev.call_a);
                 pthread_mutex_unlock(lk);
             }
-            if (session_owns_slot) 
-                PJ_LOG(3, (THIS_FILE, "[TIMER] Stop A waiting prompt before treatment"));
-             else 
-                PJ_LOG(3, (THIS_FILE,  "[TIMER] Stop orphaned A waiting prompt (A-leg gone)"));
-	    cc_stop_wav(ev.player_a, PJSUA_INVALID_ID);
+            if (session_owns_slot)
+                CC_SLOG(3, ev.session,
+                        "[TIMER] Stop A waiting prompt before treatment");
+            else
+                CC_SLOG(3, ev.session,
+                        "[TIMER] Stop orphaned A waiting prompt (A-leg gone)");
+            cc_stop_wav(ev.player_a, PJSUA_INVALID_ID);
             ev.player_a = PJSUA_INVALID_ID;
         }
 
@@ -339,9 +373,11 @@ static void *timer_thread_fn(void *arg)
          * worker's copy of the event.  The timer held its own ref (ev.reason)
          * while the event sat in the heap; that timer ref must be released
          * here regardless of whether the post succeeded.
-         * On failure also clear a_treatment_running so maybe_finalize can run.
-         * For HANGUP_A_ONLY, also hang up + emit deferred CDR — otherwise A
-         * stays up forever after a queue-full drop. */
+         * On failure clear every maybe_finalize gate that this event owns —
+         * previously only a_treatment_running was cleared, so a queue-full
+         * drop of RING/DTMF/ORIGINATE_B/ACCEPT_* left the flag stuck and the
+         * owner ref leaked forever (live= climb under overload).
+         * For HANGUP_A_ONLY / WAV_HANGUP_A / ORIGINATE_B also force hangup. */
         int posted = (cc_worker_post(&ev) == 0);
         if (!posted && ev.session) {
             cc_session_t *s = ev.session;
@@ -349,8 +385,29 @@ static void *timer_thread_fn(void *arg)
             char status[32];
             char reason[64];
             int need_end = 0;
+            int gate_drop = 0;
+            int already_final = 0;
             pjsua_call_id call_a = ev.call_a;
             pjsip_status_code code = (pjsip_status_code)ev.sip_code;
+
+            /*
+             * Early invalidate clears ring/dtmf/b_orig gates so maybe_finalize
+             * can run while the timer entry is still in the heap. When it
+             * later fires, cc_worker_post fails acquire (final_cleanup_started)
+             * — that is expected, not a queue-full. Do not count/log as drop.
+             */
+            pthread_mutex_lock(lock);
+            already_final = s->final_cleanup_started;
+            pthread_mutex_unlock(lock);
+            if (already_final) {
+                PJ_LOG(4, (THIS_FILE,
+                           "[TIMER] stale type=%d after finalize — skip drop path",
+                           ev.type));
+                goto timer_release_ref;
+            }
+
+            atomic_fetch_add_explicit(&g_timer_post_drops, 1,
+                                      memory_order_relaxed);
 
             if (ev.type == CC_EV_HANGUP_A_ONLY) {
                 if (ev.player_a != PJSUA_INVALID_ID) {
@@ -373,12 +430,80 @@ static void *timer_thread_fn(void *arg)
                            "[TIMER] HANGUP_A_ONLY dropped (queue full) — "
                            "forced hangup call_a=%d",
                            call_a));
+            } else if (ev.type == CC_EV_WAV_HANGUP_A) {
+                if (ev.player_a != PJSUA_INVALID_ID) {
+                    cc_stop_wav(ev.player_a, PJSUA_INVALID_ID);
+                    ev.player_a = PJSUA_INVALID_ID;
+                }
+                if (cc_session_call_is_current(s, call_a, 1))
+                    cc_safe_hangup(call_a, code != 0 ? code
+                                                     : PJSIP_SC_TEMPORARILY_UNAVAILABLE);
+                pthread_mutex_lock(lock);
+                s->a_treatment_running = 0;
+                pthread_mutex_unlock(lock);
+                PJ_LOG(1, (THIS_FILE,
+                           "[TIMER] WAV_HANGUP_A dropped (queue full) — "
+                           "forced hangup call_a=%d",
+                           call_a));
+            } else if (ev.type == CC_EV_ORIGINATE_B) {
+                void *orig_arg = NULL;
+                pjsua_call_id call_a_cur = PJSUA_INVALID_ID;
+
+                gate_drop = 1;
+                pthread_mutex_lock(lock);
+                orig_arg = s->originate_arg;
+                s->originate_arg = NULL;
+                s->b_origination_pending = 0;
+                s->torn_down = 1;
+                call_a_cur = s->call_a;
+                pthread_mutex_unlock(lock);
+                free(orig_arg);
+                cc_session_mark_end(s, "FAILED", "SYSTEM_ERROR");
+                if (call_a_cur != PJSUA_INVALID_ID)
+                    cc_safe_hangup(call_a_cur, PJSIP_SC_SERVICE_UNAVAILABLE);
+                PJ_LOG(1, (THIS_FILE,
+                           "[TIMER] ORIGINATE_B dropped (queue full) — "
+                           "cleared b_origination_pending call_a=%d",
+                           call_a_cur));
+            } else if (ev.type == CC_EV_RING_TIMER ||
+                       ev.type == CC_EV_DTMF_TIMER) {
+                gate_drop = 1;
+                pthread_mutex_lock(lock);
+                if (ev.type == CC_EV_RING_TIMER)
+                    s->ring_timer_started = 0;
+                else
+                    s->dtmf_timer_started = 0;
+                pthread_mutex_unlock(lock);
+                PJ_LOG(1, (THIS_FILE,
+                           "[TIMER] %s dropped (queue full) — cleared gate "
+                           "call_b=%d",
+                           ev.type == CC_EV_RING_TIMER ? "RING_TIMER"
+                                                       : "DTMF_TIMER",
+                           ev.call_b));
+            } else if (ev.type == CC_EV_ACCEPT_TRANSITION ||
+                       ev.type == CC_EV_ACCEPT_BRIDGE_WAIT ||
+                       ev.type == CC_EV_ACCEPT_BRIDGE) {
+                gate_drop = 1;
+                pthread_mutex_lock(lock);
+                s->accept_transition_pending = 0;
+                pthread_mutex_unlock(lock);
+                PJ_LOG(1, (THIS_FILE,
+                           "[TIMER] ACCEPT phase type=%d dropped (queue full) — "
+                           "cleared accept_transition_pending",
+                           ev.type));
             } else {
                 pthread_mutex_lock(lock);
                 s->a_treatment_running = 0;
                 pthread_mutex_unlock(lock);
             }
+            /* Dropped post bypasses process_event (which runs maybe_finalize).
+             * Gate clears above may be the last blocker — finalize here while
+             * the timer ref still keeps s alive. */
+            cc_session_maybe_finalize(s);
+            if (gate_drop)
+                cc_session_log_leak_stats("timer-gate-drop");
         }
+timer_release_ref:
         if (ev.session)
             cc_session_release_reason(ev.session, ev.reason);
 
@@ -400,9 +525,17 @@ int cc_worker_post_delayed(cc_event_t *ev, int wait_ms)
     if (ev->session && !cc_session_acquire_reason(ev->session, ev->reason))
         return -1;
 
+    /* Stamp serial now (session alive, we hold a ref) — not at timer fire. */
+    if (ev->session && ev->session_serial == 0) {
+        CC_SESSION_LOCK(ev->session);
+        ev->session_serial = ev->session->session_serial;
+        CC_SESSION_UNLOCK(ev->session);
+    }
+
     pthread_mutex_lock(&g_timer_mutex);
     if (g_timer_count >= CC_TIMER_HEAP_MAX) {
         pthread_mutex_unlock(&g_timer_mutex);
+        atomic_fetch_add_explicit(&g_timer_post_drops, 1, memory_order_relaxed);
         if (ev->session)
             cc_session_release_reason(ev->session, ev->reason);
         PJ_LOG(1, (THIS_FILE, "[TIMER] heap full — delayed event dropped"));
@@ -498,8 +631,12 @@ int cc_worker_post(cc_event_t *ev)
     if (ev->session) {
         /* Stamp the serial at post time under the session lock so the
          * worker can detect stale events from reused call_id slots. */
+        /* Delayed events are stamped at schedule time (cc_worker_post_delayed)
+         * so a reused session address at timer-fire time is caught by the
+         * serial guard; only stamp here if not already stamped. */
         CC_SESSION_LOCK(ev->session);
-        ev->session_serial = ev->session->session_serial;
+        if (ev->session_serial == 0)
+            ev->session_serial = ev->session->session_serial;
         CC_SESSION_UNLOCK(ev->session);
 
         if (!cc_session_acquire_reason(ev->session, ev->reason))
@@ -515,6 +652,7 @@ int cc_worker_post(cc_event_t *ev)
     }
 
     if (ring_push(dest, ev) != 0) {
+        atomic_fetch_add_explicit(&g_wq_drops, 1, memory_order_relaxed);
         if (ev->session)
             cc_session_release_reason(ev->session, ev->reason);
         PJ_LOG(1, (THIS_FILE,
@@ -524,6 +662,36 @@ int cc_worker_post(cc_event_t *ev)
     }
 
     return 0;
+}
+
+void cc_worker_get_queue_stats(int *timer_heap,
+                               int *wq_depth,
+                               int *aq_depth,
+                               unsigned long *timer_post_drops,
+                               unsigned long *wq_drops)
+{
+    unsigned head, tail;
+
+    if (timer_heap) {
+        pthread_mutex_lock(&g_timer_mutex);
+        *timer_heap = g_timer_count;
+        pthread_mutex_unlock(&g_timer_mutex);
+    }
+    if (wq_depth) {
+        head = atomic_load_explicit(&g_ring.head, memory_order_relaxed);
+        tail = atomic_load_explicit(&g_ring.tail, memory_order_relaxed);
+        *wq_depth = (int)(head - tail);
+    }
+    if (aq_depth) {
+        head = atomic_load_explicit(&g_answer_ring.head, memory_order_relaxed);
+        tail = atomic_load_explicit(&g_answer_ring.tail, memory_order_relaxed);
+        *aq_depth = (int)(head - tail);
+    }
+    if (timer_post_drops)
+        *timer_post_drops = atomic_load_explicit(&g_timer_post_drops,
+                                                 memory_order_relaxed);
+    if (wq_drops)
+        *wq_drops = atomic_load_explicit(&g_wq_drops, memory_order_relaxed);
 }
 
 /* ── Helper: WAV player duration ─────────────────────────────────────────── */
@@ -628,15 +796,15 @@ static void ev_wav_hangup_a(cc_event_t *ev)
         session_owns_slot = (s->call_a == call_a);
         CC_SESSION_UNLOCK(s);
         if (!session_owns_slot) {
-	                if (ev->player_a != PJSUA_INVALID_ID) {
-                PJ_LOG(3, (THIS_FILE,
-                           "[WAV] stale CC_EV_WAV_HANGUP_A — stop orphaned player=%d",
-                           (int)ev->player_a));
+            if (ev->player_a != PJSUA_INVALID_ID) {
+                CC_SLOG(3, s,
+                        "[WAV] stale CC_EV_WAV_HANGUP_A — stop orphaned player=%d",
+                        (int)ev->player_a);
                 cc_stop_wav(ev->player_a, PJSUA_INVALID_ID);
                 ev->player_a = PJSUA_INVALID_ID;
             } else {
-                PJ_LOG(3, (THIS_FILE,
-                           "[WAV] stale CC_EV_WAV_HANGUP_A — A-leg gone, aborting"));
+                CC_SLOG(3, s,
+                        "[WAV] stale CC_EV_WAV_HANGUP_A — A-leg gone, aborting");
             }
             pthread_mutex_t *lock = s->lock;
             pthread_mutex_lock(lock);
@@ -786,98 +954,6 @@ static void mca_clear_treatment(cc_session_t *s)
     pthread_mutex_unlock(lock);
 }
 
-/* Emit CDR / rtpengine delete when follow-up audio cannot run. */
-static void mca_mark_end_if_deferred(cc_session_t *s)
-{
-    char status[32];
-    char reason[64];
-    int need_end = 0;
-
-    CC_SESSION_LOCK(s);
-    if (!s->end_reported && s->final_status[0] != '\0') {
-        snprintf(status, sizeof(status), "%s", s->final_status);
-        snprintf(reason, sizeof(reason), "%s", s->final_reason);
-        need_end = 1;
-    }
-    CC_SESSION_UNLOCK(s);
-    if (need_end)
-        cc_session_mark_end(s, status, reason);
-}
-
-/* Play follow-up WAV then hang up via delayed CC_EV_HANGUP_A_ONLY (no sleep).
- * Caller must have stored final_* and set torn_down; mark_end runs from
- * HANGUP_A_ONLY so RTPengine stays up for the confirmation prompt. */
-static void mca_followup_wav_then_hangup(cc_session_t *s,
-                                         pjsua_call_id call_a,
-                                         const char *path,
-                                         pjsip_status_code code)
-{
-    pjsua_player_id pid;
-    int wav_ms, cap, wait_ms;
-    cc_event_t hev;
-
-    if (!cc_session_call_is_current(s, call_a, 1)) {
-        mca_clear_treatment(s);
-        mca_mark_end_if_deferred(s);
-        return;
-    }
-
-    pid = cc_start_wav(call_a, path, PJ_FALSE);
-    if (pid == PJSUA_INVALID_ID) {
-        /*
-         * Prompt missing / RTPengine play failed: do not wait for a fake
-         * duration (cc_wav_player_duration_ms(INVALID) returns 4000). Hang
-         * up A immediately and emit deferred CDR.
-         */
-        PJ_LOG(1, (THIS_FILE,
-                   "[VOICE] MCA follow-up start failed path=%s — hangup now",
-                   path ? path : "(null)"));
-        if (cc_session_call_is_current(s, call_a, 1))
-            cc_safe_hangup(call_a, code);
-        mca_clear_treatment(s);
-        mca_mark_end_if_deferred(s);
-        return;
-    }
-
-    wav_ms = worker_player_duration_ms(pid);
-    cap = cc_cfg_free_period_ms();
-    wait_ms = wav_ms > cap ? cap : wav_ms;
-    if (wait_ms <= 0)
-        wait_ms = 1;
-
-    {
-        int stored = 0;
-        CC_SESSION_LOCK(s);
-        if (s->call_a == call_a && s->player_a == PJSUA_INVALID_ID &&
-            pid != PJSUA_INVALID_ID)
-        {
-            s->player_a = pid;
-            stored = 1;
-        }
-        CC_SESSION_UNLOCK(s);
-        if (!stored && pid != PJSUA_INVALID_ID) {
-            cc_stop_wav(pid, PJSUA_INVALID_ID);
-            pid = PJSUA_INVALID_ID;
-        }
-    }
-
-    memset(&hev, 0, sizeof(hev));
-    hev.type     = CC_EV_HANGUP_A_ONLY;
-    hev.session  = s;
-    hev.call_a   = call_a;
-    hev.sip_code = (int)code;
-    hev.player_a = pid;
-    snprintf(hev.reason, sizeof(hev.reason), "mca-hangup-a");
-    if (cc_worker_post_delayed(&hev, wait_ms) != 0) {
-        if (pid != PJSUA_INVALID_ID)
-            cc_stop_wav(pid, PJSUA_INVALID_ID);
-        if (cc_session_call_is_current(s, call_a, 1))
-            cc_safe_hangup(call_a, code);
-        mca_clear_treatment(s);
-        mca_mark_end_if_deferred(s);
-    }
-}
-
 /* CC_EV_MCA_STOP_PROMPT — offer WAV finished; keep waiting for DTMF. */
 static void ev_mca_stop_prompt(cc_event_t *ev)
 {
@@ -904,10 +980,12 @@ static void ev_mca_wait(cc_event_t *ev)
     pjsua_player_id take;
     int decided;
     int waiting;
+    int end_reported;
 
     CC_SESSION_LOCK(s);
     decided = s->mca_decided;
     waiting = s->mca_waiting;
+    end_reported = s->end_reported;
     s->mca_waiting = 0;
     CC_SESSION_UNLOCK(s);
 
@@ -926,6 +1004,17 @@ static void ev_mca_wait(cc_event_t *ev)
         PJ_LOG(3, (THIS_FILE, "[MCA] timeout — no DTMF, hangup A"));
         cc_session_mark_end(s, "FAILED", "SPONSOR_UNREACHABLE_NoMCA");
         cc_safe_hangup(call_a, PJSIP_SC_TEMPORARILY_UNAVAILABLE);
+    } else if (!end_reported) {
+        /*
+         * A already left MCA (BYE cleared mca_waiting) or A-leg gone, but
+         * mark_end never ran — still emit CDR + RTPengine delete. Without
+         * this, final cleanup can leave RE until TIMEOUT (prod cc-1000).
+         */
+        PJ_LOG(3, (THIS_FILE,
+                   "[MCA] timeout — A already gone, emit "
+                   "SPONSOR_UNREACHABLE_NoMCA (waiting=%d)",
+                   waiting));
+        cc_session_mark_end(s, "FAILED", "SPONSOR_UNREACHABLE_NoMCA");
     }
 
     mca_clear_treatment(s);
@@ -939,7 +1028,6 @@ static void ev_mca_resolve(cc_event_t *ev)
     pjsua_player_id take;
     int decided;
     const char *end_reason;
-    const char *wav_path;
 
     CC_SESSION_LOCK(s);
     decided = s->mca_decided;
@@ -955,14 +1043,13 @@ static void ev_mca_resolve(cc_event_t *ev)
 
     if (decided == 1 || decided == 2) {
         /*
-         * Same as validation-reject: store CDR fields + torn_down, play
-         * confirmation WAV, then mark_end from HANGUP_A_ONLY so RTPengine
-         * is not deleted before MCA_SENT / MCA_NOT_SENT audio.
+         * Digit 1 = MCA requested → SPONSOR_UNREACHABLE_MCA.
+         * Digit 2 / other = declined → SPONSOR_UNREACHABLE_NoMCA.
+         * Both: immediate mark_end + hangup — no MCA_SENT / MCA_NOT_SENT
+         * confirmation prompts.
          */
         end_reason = (decided == 1) ? "SPONSOR_UNREACHABLE_MCA"
                                     : "SPONSOR_UNREACHABLE_NoMCA";
-        wav_path = cc_prompt_get_path(decided == 1 ? CC_PROMPT_MCA_SENT
-                                                   : CC_PROMPT_MCA_NOT_SENT);
 
         CC_SESSION_LOCK(s);
         s->torn_down = 1;
@@ -971,10 +1058,13 @@ static void ev_mca_resolve(cc_event_t *ev)
         CC_SESSION_UNLOCK(s);
 
         PJ_LOG(3, (THIS_FILE,
-                   "[MCA] resolve decided=%d reason=%s play=%s (defer mark_end)",
-                   decided, end_reason, wav_path ? wav_path : "(null)"));
-
-        mca_followup_wav_then_hangup(s, call_a, wav_path, PJSIP_SC_OK);
+                   "[MCA] resolve decided=%d reason=%s — drop A (no MCA "
+                   "confirmation prompt)",
+                   decided, end_reason));
+        cc_session_mark_end(s, "FAILED", end_reason);
+        if (cc_session_call_is_current(s, call_a, 1))
+            cc_safe_hangup(call_a, PJSIP_SC_OK);
+        mca_clear_treatment(s);
     } else {
         cc_session_mark_end(s, "FAILED", "SPONSOR_UNREACHABLE_NoMCA");
         if (cc_session_call_is_current(s, call_a, 1))
@@ -1600,9 +1690,13 @@ static void ev_timer(cc_event_t *ev, int is_ring)
 
     if (is_ring) {
         int fired = 0;
+        int tx_flow = 0;
         PJ_LOG(2, (THIS_FILE, "[WORKER] ring timeout — NO_ANSWER"));
         CC_SESSION_LOCK(s);
         if (!s->accepted && !s->torn_down && s->call_b == call_b) {
+            tx_flow = s->tx_flow;
+            if (tx_flow)
+                s->tx_phase = CC_TX_ENDING;
             s->decision_completed = 1;
             s->decision_digit = '\0';
             s->torn_down = 1;
@@ -1618,7 +1712,8 @@ static void ev_timer(cc_event_t *ev, int is_ring)
                 cc_safe_hangup(call_b, PJSIP_SC_REQUEST_TIMEOUT);
             /* NOT_AVAILABLE_TO_PAY (1.45.wav) — defer mark_end until after play */
             leg_a_play_prompt_then_hangup(s,
-                                          CC_PROMPT_NOT_AVAILABLE_TO_PAY,
+                                          tx_flow ? CC_PROMPT_TX_B_NOT_CHARGED
+                                                  : CC_PROMPT_NOT_AVAILABLE_TO_PAY,
                                           PJSIP_SC_TEMPORARILY_UNAVAILABLE);
             CC_SESSION_LOCK(s);
             treatment_armed = s->a_treatment_running;
@@ -3236,14 +3331,26 @@ static void process_event(cc_event_t *ev)
         int digit = ev->sip_code;
         if (ev->call_b != PJSUA_INVALID_ID)
             leg_b_on_dtmf(ev->call_b, digit, ev->session);
-        else if (ev->call_a != PJSUA_INVALID_ID)
+        else if (ev->call_a != PJSUA_INVALID_ID &&
+                 !cc_talkxtra_on_a_dtmf(ev->session, ev->call_a, digit))
             leg_a_on_dtmf_mca(ev->call_a, digit, ev->session);
         break;
     }
+    case CC_EV_TX_MENU_TIMEOUT:     cc_talkxtra_ev_menu_timeout(ev); break;
+    case CC_EV_TX_HOLD_DONE:        cc_talkxtra_ev_hold_done(ev);    break;
+    case CC_EV_TX_DIGIT:            cc_talkxtra_ev_digit(ev);        break;
     case CC_EV_VASYNC_CB:
         /* session is NULL — skip session release */
         if (ev->data) {
             vasync_cb_event_t *e = (vasync_cb_event_t *)ev->data;
+            e->cb(e->cb_arg, &e->result);
+            free(e);
+        }
+        return;
+    case CC_EV_TX_CB:
+        /* session is NULL — the callback releases its own ref */
+        if (ev->data) {
+            cc_tx_cb_event_t *e = (cc_tx_cb_event_t *)ev->data;
             e->cb(e->cb_arg, &e->result);
             free(e);
         }

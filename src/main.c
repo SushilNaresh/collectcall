@@ -12,14 +12,19 @@
 #include "b2bua.h"
 #include "app_logger.h"
 #include "config.h"
+#include "ctl.h"
 #include "env_loader.h"
 #include "options.h"
 #include "prompt_mapping.h"
 #include "runtime_config.h"
 #include "rtpengine.h"
+#include "session.h"
 #include "utils.h"
 #include "worker.h"
 #include "validation_async.h"
+#include "talkxtra.h"
+#include "sip_method_log.h"
+#include "x_orig_sbc.h"
 
 #include <pjsua-lib/pjsua.h>
 #include <pjsua-lib/pjsua_internal.h>
@@ -35,6 +40,7 @@
 #include <sys/select.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #define THIS_FILE "main.c"
 
@@ -156,6 +162,13 @@ int main(void)
     log_cfg.level         = cc_cfg_log_level();
     log_cfg.console_level = 0;
     log_cfg.cb            = &cc_app_logger_writer;
+    /* Date/time is prepended in cc_app_logger_writer. Do not use PJ TIME:
+     * concurrent pjsua log_call_dump() races pj_log_set_decor(0) and can
+     * permanently strip timestamps after hangups under load (often noticed
+     * around log rotate). */
+    log_cfg.decor = PJ_LOG_HAS_SENDER | PJ_LOG_HAS_NEWLINE |
+                    PJ_LOG_HAS_SPACE | PJ_LOG_HAS_THREAD_SWC |
+                    PJ_LOG_HAS_INDENT;
 
     pjsua_media_config_default(&med_cfg);
     med_cfg.no_vad         = PJ_TRUE;  /* disable VAD — B2BUA must always forward RTP */
@@ -234,6 +247,27 @@ int main(void)
                    "[CONFIG] contact fixup module not registered: %d "
                    "(bracketed-GRUU ACKs may fail)", status));
 
+    status = cc_x_orig_sbc_install();
+    if (status != PJ_SUCCESS)
+        PJ_LOG(2, (THIS_FILE,
+                   "[CONFIG] X-Orig-SBC TX injector not registered: %d",
+                   status));
+
+    PJ_LOG(1, (THIS_FILE,
+               "[SIP-CANARY] main calling cc_sip_method_log_install()"));
+    status = cc_sip_method_log_install();
+    if (status != PJ_SUCCESS)
+        PJ_LOG(1, (THIS_FILE,
+                   "[CONFIG] SIP method log module not registered: %d",
+                   status));
+    else if (cc_cfg_sip_method_log())
+        PJ_LOG(1, (THIS_FILE,
+                   "[CONFIG] SIP method log on (level>=3 one-liners; "
+                   "full dumps still need CC_LOG_LEVEL>=4)"));
+    else
+        PJ_LOG(1, (THIS_FILE,
+                   "[SIP-CANARY] install returned OK but sip_method_log off"));
+
     cc_app_logger_install_pj_writer();
     PJ_LOG(3, (THIS_FILE,
                "[CONFIG] PJSUA_MAX_CALLS compile_limit=%d ua_cfg.max_calls=%d",
@@ -267,7 +301,7 @@ int main(void)
                cc_cfg_validation_port(),
                CC_VALIDATION_TIMEOUT_MS));
     PJ_LOG(3, (THIS_FILE,
-               "[CONFIG] initiate_source=PREFIX_INITIATED|LOW_BALANCE(fundless) service_key_mode=%s",
+               "[CONFIG] initiate_source=PREFIX_INITIATED|LOW_BALANCE(fundless)|NEGATIVE_BALANCE(negative) service_key_mode=%s",
                cc_cfg_service_key_mode_name()));
     PJ_LOG(3, (THIS_FILE,
                "[CONFIG] end_udp_enable=%d target=%s:%d",
@@ -281,8 +315,32 @@ int main(void)
                "[CONFIG] free_period_ms=%d",
                cc_cfg_free_period_ms()));
     PJ_LOG(3, (THIS_FILE,
-               "[CONFIG] fundless_prefixes=%s",
-               cc_cfg_fundless_prefixes()));
+               "[CONFIG] negative_prefixes=%s (NEGATIVE_BALANCE; no TalkXtra) "
+               "fundless_prefixes=%s (TalkXtra entry if ENABLE=1)",
+               cc_cfg_negative_prefixes()[0]
+                   ? cc_cfg_negative_prefixes() : "<none>",
+               cc_cfg_fundless_prefixes()[0]
+                   ? cc_cfg_fundless_prefixes() : "<none>"));
+    PJ_LOG(3, (THIS_FILE,
+               "[CONFIG] talkxtra enable=%d (entry=CC_FUNDLESS_PREFIXES) "
+               "profile=%s:%d/%dms "
+               "profile_strip=%s "
+               "initiate=%s:%d/%dms end=%s:%d source=%s dtmf_wait_ms=%d "
+               "max_attempts=%d b_prefix=%s "
+               "gstn_location_from=%c",
+               cc_cfg_talkxtra_enabled(),
+               cc_cfg_talkxtra_profile_host(), cc_cfg_talkxtra_profile_port(),
+               cc_cfg_talkxtra_profile_timeout_ms(),
+               cc_cfg_talkxtra_profile_strip_prefixes()[0]
+                   ? cc_cfg_talkxtra_profile_strip_prefixes() : "<none>",
+               cc_cfg_talkxtra_initiate_host(), cc_cfg_talkxtra_initiate_port(),
+               cc_cfg_talkxtra_initiate_timeout_ms(),
+               cc_cfg_talkxtra_end_host(), cc_cfg_talkxtra_end_port(),
+               cc_cfg_talkxtra_source(), cc_cfg_talkxtra_dtmf_wait_ms(),
+               cc_cfg_talkxtra_max_attempts(),
+               cc_cfg_talkxtra_b_prefix()[0]
+                   ? cc_cfg_talkxtra_b_prefix() : "<none>",
+               cc_cfg_gstn_location_source()));
     PJ_LOG(3, (THIS_FILE,
                "[CONFIG] validation_timeout_ms=%d",
                cc_cfg_validation_timeout_ms()));
@@ -524,6 +582,9 @@ int main(void)
     PJ_LOG(3, (THIS_FILE,
                "[WORKER] pools started (general=%d answer=%d)",
                CC_WORKER_POOL_SIZE, CC_ANSWER_WORKER_POOL_SIZE));
+    /* True idle floor: after pjsua_init/start (call table) + workers.
+     * Earlier boot (pre-init) understated RSS (~57 vs ~244 MiB). */
+    cc_session_log_leak_stats_now("boot");
 
     if (cc_vasync_init() != 0) {
         PJ_LOG(1, (THIS_FILE, "[ERROR] async validation init failed"));
@@ -542,6 +603,11 @@ int main(void)
         return 1;
     }
 
+    /* Failure only disables TalkXtra; low-balance calls keep the normal flow. */
+    if (cc_talkxtra_init() != 0)
+        PJ_LOG(1, (THIS_FILE,
+                   "[ERROR] TalkXtra UDP init failed — TalkXtra disabled"));
+
 #if CC_OPTIONS_ENABLE
 #if CC_OPTIONS_PERIODIC_ENABLE
     cc_options_start_periodic();
@@ -549,6 +615,10 @@ int main(void)
     cc_options_send_once(CC_OPTIONS_TARGET_URI);
 #endif
 #endif
+
+    /* Local ops socket (scripts/collectctl). Failure is non-fatal. */
+    if (cc_ctl_start() != PJ_SUCCESS)
+        PJ_LOG(2, (THIS_FILE, "[CTL] start failed — continuing without ctl"));
 
     /* ── 7. Main event loop ──────────────────────────────────────── */
     /*
@@ -595,6 +665,21 @@ int main(void)
             long wait_ms = CC_EVENT_LOOP_MAX_MS;
             int nfds;
             pj_size_t heap_size;
+            static long long last_rss_hb_ms = 0;
+            struct timespec rss_ts;
+            long long rss_now_ms;
+
+            /* RSS / pool canary every 60s for begin→end growth forensics
+             * (survives log rotate; grep leak-stats why=heartbeat-60s). */
+            clock_gettime(CLOCK_MONOTONIC, &rss_ts);
+            rss_now_ms = (long long)rss_ts.tv_sec * 1000 +
+                         rss_ts.tv_nsec / 1000000;
+            if (last_rss_hb_ms == 0)
+                last_rss_hb_ms = rss_now_ms;
+            else if (rss_now_ms - last_rss_hb_ms >= 60000) {
+                last_rss_hb_ms = rss_now_ms;
+                cc_session_log_leak_stats_now("heartbeat-60s");
+            }
 
             /* Process pending SIP events first (non-blocking) */
             pj_timeout.sec  = 0;
@@ -697,10 +782,12 @@ int main(void)
     }
 
     PJ_LOG(3, (THIS_FILE, "Shutting down..."));
+    cc_ctl_stop();
 #if CC_OPTIONS_ENABLE
     cc_options_stop_periodic();
 #endif
     cc_vasync_destroy();
+    cc_talkxtra_destroy();
     cc_endcall_udp_destroy();
     cc_worker_stop();
     cc_rtpengine_shutdown();

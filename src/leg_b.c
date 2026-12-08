@@ -13,6 +13,7 @@
 #include "runtime_config.h"
 #include "worker.h"
 #include "rtpengine.h"
+#include "talkxtra.h"
 
 #include <pjsua-lib/pjsua.h>
 #include <pjmedia/sdp.h>
@@ -58,10 +59,9 @@ void leg_b_on_call_state(pjsua_call_id call_id, cc_session_t *session)
         return;
     }
 
-    PJ_LOG(3, (THIS_FILE, "[B] call_id=%d state=%.*s reason=%.*s",
-               call_id,
-               (int)ci.state_text.slen, ci.state_text.ptr,
-               (int)ci.last_status_text.slen, ci.last_status_text.ptr));
+    CC_SLOG(3, session, "[B] state=%.*s reason=%.*s",
+            (int)ci.state_text.slen, ci.state_text.ptr,
+            (int)ci.last_status_text.slen, ci.last_status_text.ptr);
 
     if (ci.state == PJSIP_INV_STATE_CONFIRMED) {
         /* Stamp B-confirmed monotonic time — free-period baseline starts here */
@@ -78,7 +78,10 @@ void leg_b_on_call_state(pjsua_call_id call_id, cc_session_t *session)
          * If the media-state thread is already polling for CONFIRMED
          * it will unblock naturally; this call handles the case where
          * media was already active before CONFIRMED fired. */
-        PJ_LOG(3, (THIS_FILE, "[B] CONFIRMED — attempting early collect prompt start"));
+        /* TalkXtra: A already chose the bundle — bridge without B prompt.
+         * leg_b_on_media_state still stamps b_answer_ts / isolates legs. */
+        if (!cc_talkxtra_on_b_confirmed(session, call_id))
+            PJ_LOG(3, (THIS_FILE, "[B] CONFIRMED — attempting early collect prompt start"));
         leg_b_on_media_state(call_id, session);
     }
 
@@ -135,16 +138,20 @@ void leg_b_on_call_state(pjsua_call_id call_id, cc_session_t *session)
 
         cc_session_invalidate_b(session, call_id);
 
-        if (should_reject_a) {
+        if (should_reject_a && cc_talkxtra_on_b_failed(session, ci.last_status)) {
+            PJ_LOG(3, (THIS_FILE,
+                       "[B] TalkXtra B failed before answer status=%d",
+                       ci.last_status));
+        } else if (should_reject_a) {
 
             /* B dropped before accepting — play rejection to A */
             PJ_LOG(3, (THIS_FILE, "[B] disconnected before accept — reject A"));
 
             if (ci.last_status == PJSIP_SC_TEMPORARILY_UNAVAILABLE) {
-                /* 480: play UNAVAILABLE prompt, wait for A DTMF 1 for MCA */
+                /* 480: announce once (12.wav), auto MCA — no A DTMF */
                 leg_a_play_mca_wait(session, CC_PROMPT_UNAVAILABLE);
             } else if (ci.last_status == PJSIP_SC_BUSY_HERE) {
-                /* 486: play BUSY prompt, wait for A DTMF 1 for MCA */
+                /* 486: busy announce once, auto MCA — no A DTMF */
                 leg_a_play_mca_wait(session, CC_PROMPT_BUSY);
             } else if (ci.last_status == PJSIP_SC_DECLINE) {
                 /* 603 Decline: B explicitly rejected — play rejected.wav.
@@ -166,12 +173,10 @@ void leg_b_on_call_state(pjsua_call_id call_id, cc_session_t *session)
                     cc_session_mark_end(session, "CANCELLED",
                                         "REJECTED_BY_SPONSOR");
             } else {
-                /* 503 No SBC / 408 / 500 / etc. — same MCA offer as 480/486.
-                 * Do not mark_end yet: A may press 1 → SPONSOR_UNREACHABLE_MCA.
-                 * Shared for local_bridge and UPDATE (A still on B2BUA media). */
+                /* 503 / 408 / 500 / etc. — same auto-MCA announce as 480. */
                 PJ_LOG(3, (THIS_FILE,
-                           "[B] unreachable before accept status=%d — MCA wait "
-                           "prompt=UNAVAILABLE",
+                           "[B] unreachable before accept status=%d — auto MCA "
+                           "prompt=UNAVAILABLE reason=SPONSOR_UNREACHABLE_MCA",
                            ci.last_status));
                 leg_a_play_mca_wait(session, CC_PROMPT_UNAVAILABLE);
             }
@@ -253,6 +258,13 @@ void leg_b_on_media_state(pjsua_call_id call_id, cc_session_t *session)
         return;
     }
 
+    if (session->tx_flow) {
+        CC_SESSION_UNLOCK(session);
+        PJ_LOG(3, (THIS_FILE,
+                   "[TALKXTRA] B media before answer — no collect prompt"));
+        return;
+    }
+
     /* Whitelisted: skip collect prompt, auto-accept on CONFIRMED only */
     if (session->whitelisted) {
         CC_SESSION_UNLOCK(session);
@@ -282,11 +294,17 @@ void leg_b_on_media_state(pjsua_call_id call_id, cc_session_t *session)
     session->b_prompt_starting = 1;
     CC_SESSION_UNLOCK(session);
 
-    /* Spawn a thread to do the CONFIRMED poll + RTP poll + WAV start.
+    /* Post to worker for CONFIRMED poll + RTP poll + WAV start.
      * Must not block the PJSUA callback thread — doing so holds the
      * PJSIP worker while PRACK/200 transactions are pending, which
-     * causes reinv_timer_cb to time out acquiring the dialog lock. */
-    if (cc_session_acquire_reason(session, "b-prompt-start")) {
+     * causes reinv_timer_cb to time out acquiring the dialog lock.
+     *
+     * Do NOT acquire before cc_worker_post: post acquires its own ref and
+     * process_event releases it. A pre-acquire + successful post returned
+     * without release and leaked one ref per B collect prompt (prod
+     * inst4 2026-11-12: live≈25k, finalize_ok≈created, blocked_hits=0,
+     * live/created≈29% ≈ B-prompt fraction; RSS 549→800 with heap_used). */
+    {
         cc_event_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.type    = CC_EV_B_PROMPT_START;
@@ -295,7 +313,6 @@ void leg_b_on_media_state(pjsua_call_id call_id, cc_session_t *session)
         snprintf(ev.reason, sizeof(ev.reason), "b-prompt-start");
         if (cc_worker_post(&ev) == 0)
             return;
-        cc_session_release_reason(session, "b-prompt-start");
     }
     /* fallback: clear flag so a future media-state callback can retry */
     CC_SESSION_LOCK(session);
@@ -423,8 +440,9 @@ static void on_accept(pjsua_call_id call_b, cc_session_t *session)
     call_a = session->call_a;
     CC_SESSION_UNLOCK(session);
 
-    PJ_LOG(3, (THIS_FILE, "[CALL-CONNECTED] callId=%s", call_id));
-    PJ_LOG(3, (THIS_FILE, "[DTMF] accept media transition queued outside callback"));
+    CC_SLOG(3, session, "[CALL-CONNECTED]");
+    CC_SLOG(3, session, "[DTMF] accept media transition queued outside callback");
+    (void)call_id;
 
     /* Collect DTMF done — drop B discard sink (stop DISCARD load). */
     cc_rtpengine_dtmf_sink_detach(session, 0, "digit-1-accept");
