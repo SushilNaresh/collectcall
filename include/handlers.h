@@ -53,9 +53,9 @@ void leg_a_play_rejected_then_hangup(cc_session_t *session);
 void leg_a_play_unavailable_then_hangup(cc_session_t *session);
 
 /**
- * Play specified prompt to A once (no loop). DTMF wait is a delayed timer
- * (b_dtmf_timeout_sec), not a sleeping worker. Digit 1 → MCA_SENT then hangup;
- * other digit → MCA_NOT_SENT then hangup; no digit → hangup NoMCA.
+ * B unreachable/busy: play announce once (no A DTMF consent), stamp
+ * final_reason=SPONSOR_UNREACHABLE_MCA, then hang up A. A BYE mid-prompt
+ * keeps the same End reason.
  */
 void leg_a_play_mca_wait(cc_session_t *session, cc_prompt_tag_t prompt_tag);
 
@@ -72,6 +72,15 @@ void leg_a_renegotiate_prompt_direction(cc_session_t *session, int dir);
 void leg_a_play_prompt_then_hangup(cc_session_t *session,
                                    cc_prompt_tag_t tag,
                                    pjsip_status_code code);
+
+/**
+ * Stop whatever A is hearing and play tag once, then hang up. Unlike
+ * leg_a_play_prompt_then_hangup it never waits for / starts the WAITING
+ * prompt first (TalkXtra treatments).
+ */
+void leg_a_play_prompt_now_then_hangup(cc_session_t *session,
+                                       cc_prompt_tag_t tag,
+                                       pjsip_status_code code);
 
 /**
  * Send SIP UPDATE on A's leg to exit the RTP path.

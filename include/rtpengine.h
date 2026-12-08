@@ -149,4 +149,7 @@ void cc_rtpengine_dtmf_sink_attach(cc_session_t *s, int for_a_leg,
 void cc_rtpengine_dtmf_sink_detach(cc_session_t *s, int for_a_leg,
                                    const char *reason);
 
+/** DTMF serial→session map size (leak canary; should track live RE sessions). */
+int cc_rtpengine_re_map_count(void);
+
 #endif /* CC_RTPENGINE_H */

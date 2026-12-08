@@ -23,9 +23,15 @@
 #define CC_BLEG_FROM_USE_FINAL_DIAL_NUMBER 1
 #define CC_BLEG_STATIC_PANI_ENABLE         1
 #define CC_BLEG_STATIC_PANI                "GSTN;gstn-location=\"03930803406806\";network-provided"
+/* TalkXtra B INVITE only. C = Q.763-encoded gstn-location from the
+ * resolved subscriptionIdLocation (API, else CC_TALKXTRA_LOCATION_ID_1/2).
+ * N = A-leg PANI, or that same encoded location when A sent none.
+ * Any other value, including unset, is C. Collect ignores this. */
+#define CC_GSTN_LOCATION_FROM_CONFIG_NETWORK "C"
 #define CC_BLEG_REPLACE_COPIED_PANI        1
 
-/* Application-generated PJLIB/PJSIP log file. */
+/* Application-generated PJLIB/PJSIP log file.
+ * CC_APP_LOG_DIR is the fallback when CC_LOG_DIR is unset (relative to CWD). */
 #define CC_APP_LOG_ENABLE           1
 #define CC_APP_LOG_DIR              "logs"
 #define CC_APP_LOG_TO_CONSOLE       0    /* disable at >50 CPS — console I/O is a bottleneck */
@@ -59,7 +65,8 @@
 #define CC_VALIDATION_UDP_BIND_LOCAL_PORT 0
 #define CC_VALIDATION_UDP_LOCAL_PORT 9091
 #define CC_INITIATE_SOURCE_NORMAL    "PREFIX_INITIATED"
-#define CC_INITIATE_SOURCE_FUNDLESS  "LOW_BALANCE"
+#define CC_INITIATE_SOURCE_FUNDLESS  "LOW_BALANCE"       /* CC_FUNDLESS_PREFIXES / TalkXtra fallback */
+#define CC_INITIATE_SOURCE_NEGATIVE  "NEGATIVE_BALANCE"  /* CC_NEGATIVE_PREFIXES only */
 
 /*
  * ServiceKey handling.

@@ -169,8 +169,10 @@ pj_status_t cc_get_call_remote_rtp(pjsua_call_id call_id, cc_rtp_ep_t *ep);
 void cc_capture_fwd_headers(pjsip_msg *msg, cc_session_t *session);
 
 /**
- * Append all forwarded headers from the session to a pjsip_tx_data
- * (used when sending the outbound INVITE to B).
+ * Append all forwarded headers from the session to a pjsip_tx_data.
+ * Note: X-Orig-SBC is also injected on every B2BUA→Kamailio TX by
+ * mod-cc-x-orig-sbc (`src/x_orig_sbc.c`); this helper is idempotent-safe
+ * with that path when used on make_call.
  */
 void cc_append_fwd_headers(pjsip_tx_data *tdata, const cc_session_t *session);
 

@@ -16,6 +16,14 @@ typedef enum {
     CC_PROMPT_MOH,
     CC_PROMPT_B_CONNECTED,
     CC_PROMPT_INCOMPLETE_NUMBER,
+    /* TalkXtra (low-balance bundle purchase) */
+    CC_PROMPT_TX_MENU,
+    CC_PROMPT_TX_REMINDER,
+    CC_PROMPT_TX_INVALID,
+    CC_PROMPT_TX_UNABLE,
+    CC_PROMPT_TX_HOLD,
+    CC_PROMPT_TX_NOT_CHARGED,   /* TalkXtra initiate failed */
+    CC_PROMPT_TX_B_NOT_CHARGED, /* B unreachable / no answer / busy / cancel */
     CC_PROMPT_COUNT
 } cc_prompt_tag_t;
 

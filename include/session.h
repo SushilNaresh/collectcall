@@ -4,6 +4,7 @@
 #include <pjsua-lib/pjsua.h>
 #include <pj/pool.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <time.h>
 
 /*
@@ -50,11 +51,13 @@ typedef struct cc_session {
 
     pjsua_call_id       call_a;        /* inbound leg (PJSUA_INVALID_ID if gone) */
     pjsua_call_id       call_b;        /* outbound leg                      */
+    pjsua_call_id       call_a_last;   /* last A call_id — kept after invalidate */
+    pjsua_call_id       call_b_last;   /* last B call_id — kept after invalidate */
     pjsua_acc_id        acc_id;        /* account used for B-leg origination */
 
     char                b_number[64];  /* normalized B/sponsor number */
     char                service_key[64]; /* optional prefix from validation */
-    char                b_dial_number[128]; /* final serviceKey + B number */
+    char                b_dial_number[128]; /* optional TX prefix + serviceKey + B */
     int                 b_validation_started; /* 1 once CONFIRMED kicked off initiate API */
     int                 b_leg_started; /* 1 after eligible — B originate armed (not pre-validation) */
     int                 b_origination_pending;
@@ -84,10 +87,14 @@ typedef struct cc_session {
     long long           a_advertise_ms;      /* re-INVITE advertise attempt */
     long long           b_confirmed_ms;  /* monotonic ms when B-leg CONFIRMED */
     int                 free_period_ms;  /* snapshot of CC_FREE_PERIOD_MS at session start */
+    time_t              a_confirmed_ts;  /* wall clock when A-leg CONFIRMED */
+    time_t              b_originate_ts;  /* wall clock when B INVITE was sent */
     time_t              b_answer_ts;     /* wall clock when B-leg answered (CONFIRMED) */
     time_t              b_prompt_start_ts; /* wall clock when 1.2.wav started playing to B */
     time_t              call_connected_ts;
     time_t              call_end_ts;
+    time_t              a_disconnect_ts; /* wall clock when A-leg invalidated */
+    time_t              b_disconnect_ts; /* wall clock when B-leg invalidated */
     int                 end_reported;  /* 1 after final [CALL-END] log */
     char                final_status[32];
     char                final_reason[64];
@@ -97,6 +104,25 @@ typedef struct cc_session {
     int                 accepted;      /* 1 after B presses DTMF_ACCEPT     */
     int                 whitelisted;   /* 1 if API returned ELIGIBLE+whitelisted; skip B prompt */
     int                 fundless;      /* 1 if matched prefix is in CC_FUNDLESS_PREFIXES */
+
+    /*
+     * TalkXtra (low-balance caller buys a bundle mid-call). tx_phase is a
+     * cc_tx_phase_t (talkxtra.h). tx_flow = 1 once the profile said
+     * eligible: B leg is dialled from A with the TalkXtra service key and
+     * the TalkXtra end API replaces the normal end-call UDP.
+     */
+    int                 tx_phase;
+    int                 tx_flow;
+    int                 tx_profile_sent;
+    int                 tx_attempts;       /* menu no-entry + invalid, shared */
+    unsigned            tx_menu_seq;       /* bumps to cancel stale menu timers */
+    unsigned            tx_hold_seq;       /* bumps to cancel TX_HOLD → dial-tone timer */
+    int                 tx_menu_deferred;  /* menu waiting for A media/RE ready */
+    int                 tx_sink_attached;
+    char                tx_digit;          /* '1' or '2' once chosen */
+    char                tx_location_id[64];
+    char                a_pani[512];       /* A INVITE PANI; TalkXtra B when source is N */
+
     int                 torn_down;     /* 1 once teardown has started       */
     int                 a_prompt_starting;
     int                 a_prompt_done;       /* 1 after one-shot A waiting prompt finishes */
@@ -106,11 +132,13 @@ typedef struct cc_session {
     int                 a_treatment_running;
     /* 1 = incomplete dial answered; play 4.2 when A media/RE is ready (not on INVITE). */
     int                 a_pending_incomplete;
-    int                 mca_waiting;       /* 1 = waiting for A DTMF 1 to trigger MCA */
-    int                 mca_decided;       /* 0=none, 1=send MCA, 2=decline */
+    int                 mca_waiting;       /* legacy digit-window; auto-MCA keeps 0 */
+    int                 mca_decided;       /* 0=none, 1=send MCA (auto), 2=decline */
     int                 accept_transition_pending; /* 1 while accept-transition event is queued/running */
     int                 ring_timer_started;
     int                 dtmf_timer_started;
+    /* 1 after first [SESSION] finalize-blocked log for this session (rate-limit). */
+    int                 finalize_blocked_logged;
 
     cc_bypass_mode_t    bypass_mode;
     cc_rtp_ep_t         rtp_a;         /* A's phone RTP (from original SDP) */
@@ -204,6 +232,9 @@ typedef struct cc_session {
     cc_sip_hdr_t        fwd_hdrs[CC_MAX_FWD_HDRS];
     int                 fwd_hdr_count;
 
+    /* Kamailio X-Orig-SBC from A INVITE — injected on all B2BUA→Kamailio SIP. */
+    char                x_orig_sbc[128];
+
     char                a_rr_host[128];  /* SSP/SBC extracted from A-leg topmost Record-Route */
     int                 a_rr_port;       /* SSP port; 0 = not captured */
 
@@ -229,9 +260,39 @@ void          cc_session_invalidate_b(cc_session_t *s, pjsua_call_id call_id);
 int           cc_session_call_is_current(cc_session_t *s,
                                          pjsua_call_id call_id,
                                          int is_a_leg);
+/** Live session canary (create − destroy). */
+int           cc_session_live_count(void);
+/**
+ * One-line leak dashboard (level 2): live/created/destroyed, RSS/peak,
+ * PJSUA+session caching-pool free-list vs cap, finalize-blocked gates,
+ * worker timer_heap / queue depths / drop counts.
+ * Throttled ≤1/10s. why= tag for grep (create-500/destroy-500/timer-drop/…).
+ */
+void          cc_session_log_leak_stats(const char *why);
+/** Same line, no throttle — boot + heartbeat-60s (still updates throttle clock). */
+void          cc_session_log_leak_stats_now(const char *why);
 
 /* ── Convenience lock/unlock ────────────────────────────────────────────── */
 #define CC_SESSION_LOCK(s)   pthread_mutex_lock((s)->lock)
 #define CC_SESSION_UNLOCK(s) pthread_mutex_unlock((s)->lock)
+
+/* ── Progressive call-context logging ───────────────────────────────────── */
+/*
+ * Fixed key order on every call-path line so one grep finds the full spine:
+ *   sip_call_id=… serial=… a_slot=… b_slot=… re_call_id=… a_msisdn=… b_msisdn=…
+ * Unknown fields print as "-". Fields accumulate as the call progresses;
+ * never drop a known field on later lines. B-leg lines carry A's sip_call_id.
+ */
+#define CC_LOG_CTX_LEN  384
+
+void cc_log_ctx(const cc_session_t *s, char *buf, size_t buflen);
+
+/* level must be a bare integer literal (PJ_LOG pastes pj_log_wrapper_##level). */
+#define CC_SLOG(level, s, fmt, ...)                                         \
+    do {                                                                    \
+        char _cc_ctx[CC_LOG_CTX_LEN];                                       \
+        cc_log_ctx((s), _cc_ctx, sizeof(_cc_ctx));                          \
+        PJ_LOG(level, (THIS_FILE, "%s " fmt, _cc_ctx, ##__VA_ARGS__));      \
+    } while (0)
 
 #endif /* CC_SESSION_H */

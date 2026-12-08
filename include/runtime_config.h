@@ -47,6 +47,10 @@ const char *cc_cfg_endcall_host(void);
 int         cc_cfg_endcall_port(void);
 
 const char *cc_cfg_pani_value(void);
+/* TalkXtra B INVITE only. 'N' when the env is exactly N or n.
+ * C, unset, and every other value return 'C' (gstn-location from the
+ * resolved subscriptionIdLocation). Collect ignores this. */
+char        cc_cfg_gstn_location_source(void);
 
 const char *cc_cfg_user_agent(void);
 
@@ -98,7 +102,13 @@ const char *cc_cfg_rtpengine_media_dir(void);
 int cc_cfg_free_period_ms(void);
 
 const char *cc_cfg_fundless_prefixes(void);
+const char *cc_cfg_negative_prefixes(void);
+/* CC_FUNDLESS_PREFIXES — TalkXtra candidate (ENABLE=1 → PROFILE) and
+ * low-balance wait / collect initiate source=LOW_BALANCE. */
 int         cc_cfg_is_fundless_prefix(const char *prefix);
+/* CC_NEGATIVE_PREFIXES — straight NEGATIVE_BALANCE; never TalkXtra.
+ * If also in FUNDLESS, negative wins (no PROFILE). */
+int         cc_cfg_is_negative_prefix(const char *prefix);
 
 int cc_cfg_validation_timeout_ms(void);
 int cc_cfg_b_dtmf_timeout_sec(void);
@@ -107,6 +117,12 @@ int cc_cfg_rtp_port_start(void);
 int cc_cfg_rtp_port_count(void);
 int cc_cfg_max_calls(void);
 int cc_cfg_log_level(void);
+/* CC_LOG_DIR: directory for collect_call_*.log. Unset/empty → CC_APP_LOG_DIR
+ * ("logs", relative to process CWD). */
+const char *cc_cfg_log_dir(void);
+/* CC_SIP_METHOD_LOG: level-3 one-line [SIP] method+Call-ID (default 1).
+ * Full SIP dumps remain PJSUA msg_logging at level 4. Set 0 to disable. */
+int cc_cfg_sip_method_log(void);
 
 /**
  * Soft admission caps (0 = disabled). Reject new A INVITEs with 503 when
@@ -116,5 +132,33 @@ int cc_cfg_log_level(void);
  */
 int cc_cfg_admission_max_calls(void);
 int cc_cfg_admission_timer_heap_max(void);
+
+/*
+ * TalkXtra (CC_TALKXTRA_*). Each API has its own UDP host/port so they can
+ * be split later without code changes.
+ */
+int         cc_cfg_talkxtra_enabled(void);
+const char *cc_cfg_talkxtra_profile_host(void);
+int         cc_cfg_talkxtra_profile_port(void);
+int         cc_cfg_talkxtra_profile_timeout_ms(void);
+/* CC_TALKXTRA_PROFILE_STRIP_PREFIXES: comma list (e.g. "08084") removed from
+ * the caller before it is sent to the profile API only. */
+const char *cc_cfg_talkxtra_profile_strip_prefixes(void);
+const char *cc_cfg_talkxtra_initiate_host(void);
+int         cc_cfg_talkxtra_initiate_port(void);
+int         cc_cfg_talkxtra_initiate_timeout_ms(void);
+const char *cc_cfg_talkxtra_end_host(void);
+int         cc_cfg_talkxtra_end_port(void);
+int         cc_cfg_talkxtra_end_retries(void);
+const char *cc_cfg_talkxtra_source(void);
+const char *cc_cfg_talkxtra_api_key(void);
+const char *cc_cfg_talkxtra_tenant_id(void);
+int         cc_cfg_talkxtra_dtmf_wait_ms(void);
+int         cc_cfg_talkxtra_max_attempts(void);
+/** digit '1' or '2'; "" for anything else or when unset. */
+const char *cc_cfg_talkxtra_location_id(char digit);
+/* CC_TALKXTRA_B_PREFIX: digits prepended to the B INVITE Request-URI
+ * (before serviceKey+B) on TalkXtra only. Empty = no extra prefix. */
+const char *cc_cfg_talkxtra_b_prefix(void);
 
 #endif /* CC_RUNTIME_CONFIG_H */

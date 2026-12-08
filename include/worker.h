@@ -110,6 +110,13 @@ typedef enum {
 
     /* Async validation callback — fired by validation_async dispatcher */
     CC_EV_VASYNC_CB,
+
+    /* TalkXtra: menu no-entry timer (tx_seq), hold-done timer (tx_seq),
+     * A digit, UDP reply (data) */
+    CC_EV_TX_MENU_TIMEOUT,
+    CC_EV_TX_HOLD_DONE,
+    CC_EV_TX_DIGIT,
+    CC_EV_TX_CB,
 } cc_ev_type_t;
 
 /* ── Event payload ───────────────────────────────────────────────────────── */
@@ -132,8 +139,9 @@ typedef struct {
     int             prompt_tag;     /* cc_prompt_tag_t cast to int          */
     int             wait_ms;        /* WAV_HANGUP_A: waiting-prompt deferral sleep ms */
     pjsua_player_id player_a;       /* WAV_HANGUP_A: waiting-prompt player to stop */
+    unsigned        tx_seq;         /* TX_MENU_TIMEOUT: tx_menu_seq; TX_HOLD_DONE: tx_hold_seq */
     char            reason[32];     /* session release reason tag           */
-    void           *data;           /* CC_EV_VASYNC_CB: vasync_cb_event_t * */
+    void           *data;           /* CC_EV_VASYNC_CB: vasync_cb_event_t *; CC_EV_TX_CB: cc_tx_cb_event_t * */
 } cc_event_t;
 
 /* ── API ─────────────────────────────────────────────────────────────────── */
@@ -157,5 +165,15 @@ int  cc_worker_post(cc_event_t *ev);
  * Returns 0 on success, -1 on failure.
  */
 int  cc_worker_post_delayed(cc_event_t *ev, int wait_ms);
+
+/**
+ * Snapshot for [SESSION] leak-stats / ops greps.
+ * Depths are approximate (head−tail); drop counters are cumulative.
+ */
+void cc_worker_get_queue_stats(int *timer_heap,
+                               int *wq_depth,
+                               int *aq_depth,
+                               unsigned long *timer_post_drops,
+                               unsigned long *wq_drops);
 
 #endif /* CC_WORKER_H */
